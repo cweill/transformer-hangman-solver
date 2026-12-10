@@ -8,6 +8,8 @@ Changes vs. the notebook model (70.40% oos / 70.09% test_dictionary):
   3. Per-position CE loss only on hidden ('_') positions, plus a pooled multi-label
      head predicting "which unguessed letters are in the word" (BCE).
   Plus dropout, and checkpoint selection by validation win rate.
+  Training packs several words per row (attention blocked between words) to avoid
+  computing on padding; --pack False gives one word per row padded to 25.
 
 Run:  MODAL_PROFILE=videh uvx modal run --detach modal_train.py [--steps N --name NAME]
 """
@@ -17,7 +19,7 @@ import modal
 REPO = "/Users/cweill/github/cweill/transformer-hangman-solver/"
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("torch==2.7.1", "wandb", "numpy<2")
+    .pip_install("torch==2.7.1", "wandb", "numpy<2", "numba")
     .add_local_file(REPO + "training_dictionary.txt", "/data/training_dictionary.txt")
     .add_local_file(REPO + "test_dictionary.txt", "/data/test_dictionary.txt")
 )
@@ -48,9 +50,14 @@ def train(
     eval_every: int = 1000,
     log_every: int = 50,
     seed: int = 0,
+    pack: bool = True,  # pack several words per row (attention blocked between words)
+    pack_len: int = 32,  # row length when packing
+    pack_slack: float = 0.06,  # spare rows beyond the expected need
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
     import math, os, random, time
+    import numba
+    import numpy as np
     import torch, torch.nn as nn, torch.nn.functional as F
     import wandb
 
@@ -90,8 +97,68 @@ def train(
     # letter prior for the simulated guesser: fraction of training words containing it
     logf = (tr_pres.float().mean(0) + 1e-4).log()
 
-    def make_batch(x_all, pres_all, B, gen=None):
-        idx = torch.randint(len(x_all), (B,), device=dev, generator=gen)
+    # Packing: each step draws batch_size words uniformly (as before), then packs them
+    # best-fit-decreasing into a fixed grid of R rows x P slots. Attention is blocked
+    # between words, positions restart at 0 for each word, and the wrong-guess vector
+    # and set head are per word, so each word is computed exactly as if it had its own
+    # row (up to bf16 numerics). Removes ~60% padding while keeping GPU calls large.
+    tr_len = (tr_x != 0).sum(1)
+    tr_len_np = tr_len.cpu().numpy()
+    np_rng = np.random.default_rng(seed)
+    if pack:
+        P = pack_len
+        assert P >= int(tr_len.max())
+        R = int(math.ceil(batch_size * tr_len_np.mean() / P * (1 + pack_slack)))
+        R = (R + 7) // 8 * 8
+    else:
+        P, R = T, batch_size
+    print(f"layout: {R} rows x {P} slots for {batch_size} words/step", flush=True)
+
+    @numba.njit(cache=True)
+    def bfd_pack(lens, R, P):
+        """Best-fit decreasing. Returns row, offset per word (row=-1 if it didn't fit)."""
+        n = len(lens)
+        order = np.argsort(-lens)
+        row = np.full(n, -1, np.int64)
+        off = np.zeros(n, np.int64)
+        head = np.full(P + 1, -1, np.int64)  # rows by remaining capacity (linked list)
+        nxt = np.full(R, -1, np.int64)
+        used = 0
+        for k in range(n):
+            i = order[k]
+            l = lens[i]
+            c = l
+            while c <= P and head[c] == -1:
+                c += 1
+            if c <= P:
+                r = head[c]
+                head[c] = nxt[r]
+            elif used < R:
+                r = used
+                used += 1
+                c = P
+            else:
+                continue
+            row[i] = r
+            off[i] = P - c
+            nxt[r] = head[c - l]
+            head[c - l] = r
+        return row, off
+
+    def sample_layout():
+        idx = np_rng.integers(len(train_words), size=batch_size)
+        if pack:
+            row, off = bfd_pack(tr_len_np[idx].astype(np.int64), R, P)
+        else:
+            row, off = np.arange(batch_size), np.zeros(batch_size, np.int64)
+        to = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(
+            dev, non_blocking=True
+        )
+        return to(idx), to(row), to(off)
+
+    def word_states(x_all, pres_all, idx, gen=None):
+        """Simulated game state per word: noisy frequency-ordered guesser, random turn."""
+        B = len(idx)
         w, pres = x_all[idx], pres_all[idx]
         # noisy frequency-ordered guessing: scale ~ U(0.3, 3) spans near-greedy .. near-random
         u = torch.rand(B, NL, device=dev, generator=gen).clamp(1e-9, 1 - 1e-9)
@@ -110,7 +177,7 @@ def train(
         t = (torch.rand(B, device=dev, generator=gen) * n_alive).long()
         guessed_o = torch.arange(NL, device=dev)[None] < t[:, None]
         guessed = torch.zeros_like(pres).scatter(1, order, guessed_o)
-        return state_tensors(w, pres, guessed)
+        return w, pres, guessed
 
     def state_tensors(w, pres, guessed):
         lt = (w - 2).clamp(min=0)
@@ -120,6 +187,34 @@ def train(
         set_target = (pres & ~guessed).float()
         return x, wrong, guessed, w, set_target
 
+    def layout(x, w, row, off, R_, P_):
+        """Scatter per-word (M,T) tensors into an (R_,P_) grid. Returns grid tensors."""
+        M = len(x)
+        j = torch.arange(T, device=dev)[None]
+        lens = (x != 0).sum(1, keepdim=True)
+        valid = (j < lens) & (row >= 0)[:, None]
+        flat = (row[:, None] * P_ + off[:, None] + j)[valid]
+        X = torch.zeros(R_ * P_, dtype=torch.long, device=dev)
+        Wt = torch.zeros_like(X)
+        POS = torch.zeros_like(X)
+        SEG = torch.full_like(X, -1)
+        X[flat] = x[valid]
+        Wt[flat] = w[valid]
+        POS[flat] = j.expand(M, T)[valid]
+        SEG[flat] = torch.arange(M, device=dev)[:, None].expand(M, T)[valid]
+        return [t.view(R_, P_) for t in (X, POS, SEG, Wt)]
+
+    def make_inputs(w, pres, guessed, row=None, off=None, R_=None, P_=None):
+        """Model inputs + targets. Default layout: one word per row (eval / val loss)."""
+        x, wrong, guessed, w, set_target = state_tensors(w, pres, guessed)
+        if row is None:
+            row = torch.arange(len(x), device=dev)
+            off = torch.zeros_like(row)
+            R_, P_ = len(x), int((x != 0).sum(1).max())
+        X, POS, SEG, Wt = layout(x, w, row, off, R_, P_)
+        keep = row >= 0  # words that fit in the grid
+        return X, POS, SEG, wrong, Wt, guessed, set_target, keep
+
     # ---------------- model ----------------
     class Attn(nn.Module):
         def __init__(s):
@@ -128,14 +223,14 @@ def train(
             s.c_proj = nn.Linear(n_embd, n_embd)
             s.drop = nn.Dropout(dropout)
 
-        def forward(s, x):
+        def forward(s, x, attn_mask):
             b, t, c = x.shape
             q, k, v = s.c_attn(x).split(c, 2)
             q, k, v = [
                 z.view(b, t, n_head, c // n_head).transpose(1, 2) for z in (q, k, v)
             ]
             y = F.scaled_dot_product_attention(
-                q, k, v, dropout_p=dropout if s.training else 0.0
+                q, k, v, attn_mask=attn_mask, dropout_p=dropout if s.training else 0.0
             )
             return s.drop(s.c_proj(y.transpose(1, 2).reshape(b, t, c)))
 
@@ -151,8 +246,8 @@ def train(
                 nn.Dropout(dropout),
             )
 
-        def forward(s, x):
-            x = x + s.attn(s.ln_1(x))
+        def forward(s, x, attn_mask):
+            x = x + s.attn(s.ln_1(x), attn_mask)
             return x + s.mlp(s.ln_2(x))
 
     class HangmanNet(nn.Module):
@@ -175,24 +270,46 @@ def train(
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.zeros_(m.bias)
 
-        def forward(s, x, wrong):
-            pos = torch.arange(x.shape[1], device=x.device)
-            h = s.wte(x) + s.wpe(pos) + s.wrong_proj(wrong)[:, None, :]
+        def forward(s, X, POS, SEG, wrong):
+            """X, POS, SEG: (R,P) grid; SEG = word id per slot (-1 = padding).
+            wrong: (M,NL) per word. Returns slot logits (R,P,29), set logits (M,NL)."""
+            M = wrong.shape[0]
+            valid = SEG >= 0
+            seg = SEG.clamp(min=0)
+            h = s.wte(X) + s.wpe(POS) + s.wrong_proj(wrong)[seg] * valid[..., None]
             h = s.drop(h)
+            # attend only within the same word; padding slots attend to themselves
+            # (avoids fully-masked rows, which would produce NaN)
+            eye = torch.eye(X.shape[1], dtype=torch.bool, device=X.device)
+            attn_mask = (SEG[:, :, None] == SEG[:, None, :]) & valid[:, None, :]
+            attn_mask = (attn_mask | eye)[:, None]
             for blk in s.h:
-                h = blk(h)
+                h = blk(h, attn_mask)
             h = s.ln_f(h)
-            logits = s.lm_head(h)  # (B,T,29)
-            nonpad = (x != 0).unsqueeze(-1).float()
-            pooled = (h * nonpad).sum(1) / nonpad.sum(1).clamp(min=1)
-            return logits, s.set_head(pooled)  # (B,NL)
+            logits = s.lm_head(h)
+            # per-word mean pooling; padding goes to a dummy row M
+            idx = torch.where(valid, SEG, M).view(-1)
+            hv = h.reshape(-1, h.shape[-1]).float()
+            pooled = torch.zeros(M + 1, h.shape[-1], device=h.device).index_add_(
+                0, idx, hv
+            )
+            cnt = torch.zeros(M + 1, device=h.device).index_add_(
+                0, idx, torch.ones_like(idx, dtype=torch.float)
+            )
+            pooled = (pooled / cnt.clamp(min=1)[:, None])[:M].to(h.dtype)
+            return logits, s.set_head(pooled)
 
     model = HangmanNet().to(dev)
     n_params = sum(p.numel() for p in model.parameters())
     n_params_noemb = n_params - model.wpe.weight.numel()
-    # PaLM-style FLOPs/token: 6N + 12*L*E*T (attention). Counted over all T positions.
-    flops_per_token = 6 * n_params_noemb + 12 * n_layer * n_embd * T
-    cmodel = torch.compile(model)
+
+    # PaLM-style FLOPs per computed position at padded length L: 6N + 12*n_layer*E*L.
+    # MFU counts every computed position, padding included (the GPU does that work);
+    # perf/letter_tokens_per_s counts only real letters.
+    def flops_per_token(L):
+        return 6 * n_params_noemb + 12 * n_layer * n_embd * L
+
+    cmodel = torch.compile(model, dynamic=False)  # training grid shape is fixed
 
     decay = [p for p in model.parameters() if p.dim() >= 2]
     nodecay = [p for p in model.parameters() if p.dim() < 2]
@@ -213,14 +330,15 @@ def train(
         r = min(1.0, (it - warmup) / max(1, steps - warmup))
         return 0.1 * max_lr + 0.5 * (1 + math.cos(math.pi * r)) * 0.9 * max_lr
 
-    def losses(m, x, wrong, guessed, w, set_target):
-        logits, set_logits = m(x, wrong)
-        hidden = x == 1
-        ce = F.cross_entropy(logits[hidden].float(), w[hidden])
+    def losses(m, X, POS, SEG, wrong, Wt, guessed, set_target, keep):
+        logits, set_logits = m(X, POS, SEG, wrong)
+        hidden = X == 1
+        ce = F.cross_entropy(logits[hidden].float(), Wt[hidden])
         bce = F.binary_cross_entropy_with_logits(
             set_logits.float(), set_target, reduction="none"
         )
-        bce = (bce * (~guessed)).sum() / (~guessed).sum()
+        wmask = (~guessed) & keep[:, None]
+        bce = (bce * wmask).sum() / wmask.sum()
         return ce, bce
 
     # ---------------- vectorized hangman evaluation ----------------
@@ -241,11 +359,11 @@ def train(
                 for _ in range(NL):
                     if done.all():
                         break
-                    x, wrong, _, _, _ = state_tensors(w, pres, guessed)
+                    X, POS, SEG, wrong, *_ = make_inputs(w, pres, guessed)
                     with torch.autocast("cuda", dtype=torch.bfloat16):
-                        logits, set_logits = model(x, wrong)
-                    p = logits.float().softmax(-1)[..., 2:]  # (n,T,NL) letter probs
-                    hid = (x == 1).unsqueeze(-1).float()
+                        logits, set_logits = model(X, POS, SEG, wrong)
+                    p = logits.float().softmax(-1)[..., 2:]  # (n,L,NL) letter probs
+                    hid = (X == 1).unsqueeze(-1).float()
                     if rule == "mean":
                         score = (p * hid).sum(1) / hid.sum(1).clamp(min=1)
                     elif rule == "pos":  # P(letter appears in >=1 hidden slot)
@@ -271,18 +389,25 @@ def train(
     # fixed validation batch of simulated states
     va_x, va_pres = encode(val_words)
     vgen = torch.Generator(device=dev).manual_seed(1234)
-    val_batch = make_batch(va_x, va_pres, 8192, gen=vgen)
+    vidx = torch.randint(len(va_x), (8192,), device=dev, generator=vgen)
+    val_batch = make_inputs(*word_states(va_x, va_pres, vidx, gen=vgen))
 
     run = wandb.init(
         project="transformer-hangman-solver", name=name, config=cfg, job_type="train"
     )
     run.summary["n_params"] = n_params
-    run.summary["flops_per_token"] = flops_per_token
+    run.summary["flops_per_token"] = flops_per_token(P)
+    run.summary["grid"] = f"{R}x{P}"
     print("W&B:", run.url, "| params:", f"{n_params:,}", flush=True)
 
     os.makedirs(f"/runs/{name}", exist_ok=True)
     best, best_step = -1.0, -1
     t_last, step_last = None, 0
+    # per-log-window accumulators (GPU counters avoid a sync every step)
+    win_tokens, win_flops = 0, 0.0
+    win_letters = torch.zeros((), dtype=torch.long, device=dev)
+    win_hidden = torch.zeros((), dtype=torch.long, device=dev)
+    win_dropped = torch.zeros((), dtype=torch.long, device=dev)
     torch.cuda.synchronize()
     for step in range(steps + 1):
         if step % eval_every == 0 or step == steps:
@@ -305,13 +430,23 @@ def train(
             model.train()
             torch.cuda.synchronize()
             t_last, step_last = time.time(), step
+            win_tokens, win_flops = 0, 0.0
+            win_letters.zero_()
+            win_hidden.zero_()
+            win_dropped.zero_()
             if step == steps:
                 break
 
         lr = lr_at(step)
         for gp in opt.param_groups:
             gp["lr"] = lr
-        batch = make_batch(tr_x, tr_pres, batch_size)
+        idx, row, off = sample_layout()
+        batch = make_inputs(*word_states(tr_x, tr_pres, idx), row, off, R, P)
+        win_tokens += R * P
+        win_flops += R * P * flops_per_token(P)
+        win_letters += (batch[0] != 0).sum()
+        win_hidden += (batch[0] == 1).sum()
+        win_dropped += (~batch[-1]).sum()
         with torch.autocast("cuda", dtype=torch.bfloat16):
             ce, bce = losses(cmodel, *batch)
             loss = ce + set_loss_weight * bce
@@ -323,10 +458,29 @@ def train(
         if (step + 1) % log_every == 0:
             torch.cuda.synchronize()
             now = time.time()
-            dt = (now - t_last) / (step + 1 - step_last)  # s/step, excludes eval time
+            n_win = step + 1 - step_last
+            span = now - t_last  # excludes eval time
+            dt = span / n_win  # s/step
+            letters, hidden = win_letters.item(), win_hidden.item()
+            dropped = win_dropped.item()
+            perf = {
+                # computed positions incl. padding
+                "perf/tokens_per_s": win_tokens / span,
+                # real letters only (excludes '.' padding)
+                "perf/letter_tokens_per_s": letters / span,
+                # hidden '_' letters (targets of the per-position loss)
+                "perf/hidden_tokens_per_s": hidden / span,
+                "perf/pad_frac": 1 - letters / win_tokens,
+                "perf/examples_per_s": (batch_size * n_win - dropped) / span,
+                "perf/ms_per_step": dt * 1000,
+                "perf/mfu": win_flops / span / H100_BF16_PEAK_FLOPS,
+                "perf/dropped_words_frac": dropped / (batch_size * n_win),
+            }
             t_last, step_last = now, step + 1
-            tok_s = batch_size * T / dt
-            hidden_frac = (batch[0] == 1).float().mean().item()
+            win_tokens, win_flops = 0, 0.0
+            win_letters.zero_()
+            win_hidden.zero_()
+            win_dropped.zero_()
             wandb.log(
                 {
                     "train/loss": loss.item(),
@@ -334,11 +488,7 @@ def train(
                     "train/bce": bce.item(),
                     "train/lr": lr,
                     "train/grad_norm": norm.item(),
-                    "perf/tokens_per_s": tok_s,
-                    "perf/hidden_tokens_per_s": tok_s * hidden_frac,
-                    "perf/examples_per_s": batch_size / dt,
-                    "perf/ms_per_step": dt * 1000,
-                    "perf/mfu": flops_per_token * tok_s / H100_BF16_PEAK_FLOPS,
+                    **perf,
                 },
                 step=step + 1,
             )
@@ -361,5 +511,11 @@ def train(
 
 
 @app.local_entrypoint()
-def main(name: str = "gamestate_v1", steps: int = 12000, eval_every: int = 1000):
-    print("RESULT", train.remote(name=name, steps=steps, eval_every=eval_every))
+def main(
+    name: str = "gamestate_v1",
+    steps: int = 12000,
+    eval_every: int = 1000,
+    pack: bool = True,
+):
+    r = train.remote(name=name, steps=steps, eval_every=eval_every, pack=pack)
+    print("RESULT", r)
