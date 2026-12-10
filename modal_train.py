@@ -53,6 +53,11 @@ def train(
     pack: bool = True,  # pack several words per row (attention blocked between words)
     pack_len: int = 32,  # row length when packing
     pack_slack: float = 0.06,  # spare rows beyond the expected need
+    init_from: str = "",  # checkpoint path on the runs volume to start from
+    onpolicy_frac: float = 0.0,  # share of each batch drawn from the model's own games
+    rollout_every: int = 500,  # steps between refreshing the self-play buffer
+    rollout_games: int = 65536,  # games played per refresh
+    explore_eps: float = 0.1,  # chance per turn of a random unguessed letter in self-play
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
     import math, os, random, time
@@ -145,8 +150,9 @@ def train(
             head[c - l] = r
         return row, off
 
-    def sample_layout():
-        idx = np_rng.integers(len(train_words), size=batch_size)
+    def sample_layout(idx=None):
+        if idx is None:
+            idx = np_rng.integers(len(train_words), size=batch_size)
         if pack:
             row, off = bfd_pack(tr_len_np[idx].astype(np.int64), R, P)
         else:
@@ -300,6 +306,10 @@ def train(
             return logits, s.set_head(pooled)
 
     model = HangmanNet().to(dev)
+    if init_from:
+        runs.reload()
+        model.load_state_dict(torch.load(init_from, map_location=dev))
+        print("initialized from", init_from, flush=True)
     n_params = sum(p.numel() for p in model.parameters())
     n_params_noemb = n_params - model.wpe.weight.numel()
 
@@ -386,6 +396,61 @@ def train(
         model.train()
         return out
 
+    # ---------------- self-play (on-policy) game buffer ----------------
+    # The current model plays training words with the "mean" rule, picking a random
+    # unguessed letter with probability explore_eps per turn. For each game we keep the
+    # turn at which each letter was guessed (rank; NL = never) and the number of decision
+    # turns n, so state t is reconstructed as guessed = rank < t, as in word_states.
+    @torch.no_grad()
+    def rollout(n_games, chunk=8192):
+        model.eval()
+        idx_all = torch.randint(len(tr_x), (n_games,), device=dev)
+        ranks, ns, wins = [], [], 0
+        for i in range(0, n_games, chunk):
+            idx = idx_all[i : i + chunk]
+            w, pres = tr_x[idx], tr_pres[idx]
+            n = len(idx)
+            guessed = torch.zeros_like(pres)
+            rank = torch.full((n, NL), NL, dtype=torch.long, device=dev)
+            nt = torch.zeros(n, dtype=torch.long, device=dev)
+            misses = torch.zeros(n, dtype=torch.long, device=dev)
+            done = torch.zeros(n, dtype=torch.bool, device=dev)
+            won = torch.zeros(n, dtype=torch.bool, device=dev)
+            for turn in range(NL):
+                if done.all():
+                    break
+                X, POS, SEG, wrong, *_ = make_inputs(w, pres, guessed)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits, _ = model(X, POS, SEG, wrong)
+                p = logits.float().softmax(-1)[..., 2:]
+                hid = (X == 1).unsqueeze(-1).float()
+                score = (p * hid).sum(1) / hid.sum(1).clamp(min=1)
+                explore = torch.rand(n, device=dev) < explore_eps
+                score = torch.where(explore[:, None], torch.rand_like(score), score)
+                g = score.masked_fill(guessed, -float("inf")).argmax(1)
+                act = ~done
+                rank[act, g[act]] = turn
+                nt += act.long()
+                guessed[act, g[act]] = True
+                misses += (act & ~pres.gather(1, g[:, None]).squeeze(1)).long()
+                solved = (pres & ~guessed).sum(1) == 0
+                won |= act & solved & (misses < 6)
+                done |= solved | (misses >= 6)
+            ranks.append(rank)
+            ns.append(nt)
+            wins += won.sum().item()
+        model.train()
+        n_all = torch.cat(ns)
+        return dict(
+            idx_np=idx_all.cpu().numpy(),
+            rank=torch.cat(ranks),
+            n_np=n_all.cpu().numpy(),
+            win=wins / n_games,
+            turns=n_all.float().mean().item(),
+        )
+
+    buf = None
+
     # fixed validation batch of simulated states
     va_x, va_pres = encode(val_words)
     vgen = torch.Generator(device=dev).manual_seed(1234)
@@ -437,11 +502,47 @@ def train(
             if step == steps:
                 break
 
+        if onpolicy_frac > 0 and step % rollout_every == 0:
+            t0 = time.time()
+            buf = rollout(rollout_games)
+            wandb.log(
+                {
+                    "selfplay/win": buf["win"],
+                    "selfplay/turns": buf["turns"],
+                    "selfplay/seconds": time.time() - t0,
+                },
+                step=step,
+            )
+            torch.cuda.synchronize()
+            t_last, step_last = time.time(), step  # keep rollout out of perf metrics
+            win_tokens, win_flops = 0, 0.0
+            win_letters.zero_()
+            win_hidden.zero_()
+            win_dropped.zero_()
+
         lr = lr_at(step)
         for gp in opt.param_groups:
             gp["lr"] = lr
-        idx, row, off = sample_layout()
-        batch = make_inputs(*word_states(tr_x, tr_pres, idx), row, off, R, P)
+        k = int(round(onpolicy_frac * batch_size)) if buf is not None else 0
+        if k:
+            # one uniformly chosen turn per self-play game, then simulator words
+            g = np_rng.integers(len(buf["idx_np"]), size=k)
+            t = np.floor(np_rng.random(k) * buf["n_np"][g]).astype(np.int64)
+            idx_np = np.concatenate(
+                [
+                    buf["idx_np"][g],
+                    np_rng.integers(len(train_words), size=batch_size - k),
+                ]
+            )
+        else:
+            idx_np = None
+        idx, row, off = sample_layout(idx_np)
+        w, pres, guessed = word_states(tr_x, tr_pres, idx)
+        if k:
+            g_t = torch.from_numpy(g).to(dev)
+            t_t = torch.from_numpy(t).to(dev)
+            guessed[:k] = buf["rank"][g_t] < t_t[:, None]
+        batch = make_inputs(w, pres, guessed, row, off, R, P)
         win_tokens += R * P
         win_flops += R * P * flops_per_token(P)
         win_letters += (batch[0] != 0).sum()
@@ -516,6 +617,21 @@ def main(
     steps: int = 12000,
     eval_every: int = 1000,
     pack: bool = True,
+    init_from: str = "",
+    onpolicy_frac: float = 0.0,
+    max_lr: float = 6e-4,
+    warmup: int = 200,
+    rollout_every: int = 500,
 ):
-    r = train.remote(name=name, steps=steps, eval_every=eval_every, pack=pack)
+    r = train.remote(
+        name=name,
+        steps=steps,
+        eval_every=eval_every,
+        pack=pack,
+        init_from=init_from,
+        onpolicy_frac=onpolicy_frac,
+        max_lr=max_lr,
+        warmup=warmup,
+        rollout_every=rollout_every,
+    )
     print("RESULT", r)
