@@ -58,8 +58,17 @@ def train(
     rollout_every: int = 500,  # steps between refreshing the self-play buffer
     rollout_games: int = 65536,  # games played per refresh
     explore_eps: float = 0.1,  # chance per turn of a random unguessed letter in self-play
+    grpo: bool = False,  # GRPO fine-tuning on win/loss instead of supervised training
+    grpo_words: int = 512,  # distinct words per step
+    grpo_group: int = 8,  # sampled games per word (the GRPO group)
+    grpo_states: int = 16384,  # decision states per update (packed like a batch)
+    grpo_beta: float = 0.02,  # weight of exact KL(policy || initial policy)
+    grpo_temp: float = 1.0,  # policy temperature over the "mean" letter scores
+    grpo_eval_reps: int = 4,  # sampled games per validation word
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
+    if grpo:
+        batch_size = grpo_states  # the packing grid is sized for one update's states
     import math, os, random, time
     import numba
     import numpy as np
@@ -451,6 +460,197 @@ def train(
 
     buf = None
 
+    # ---------------- GRPO ----------------
+    # Policy: pi(letter | state) is proportional to mean_score(letter)^(1/temp) over
+    # unguessed letters, where mean_score is the per-slot letter probability averaged
+    # over hidden slots (the "mean" rule; greedy pi = the current best player).
+    def policy_logp(logits, X, SEG, guessed, M, temp):
+        p = logits.float().softmax(-1)[..., 2:]  # (R,P,NL)
+        hid = (X == 1) & (SEG >= 0)
+        idx = torch.where(hid, SEG, M).view(-1)
+        ssum = torch.zeros(M + 1, NL, device=dev).index_add_(0, idx, p.reshape(-1, NL))
+        cnt = torch.zeros(M + 1, device=dev).index_add_(
+            0, idx, torch.ones_like(idx, dtype=torch.float)
+        )
+        mean = ssum[:M] / cnt[:M].clamp(min=1)[:, None]
+        z = torch.log(mean.clamp(min=1e-8)) / temp
+        return z.masked_fill(guessed, -float("inf")).log_softmax(-1)
+
+    @torch.no_grad()
+    def play_sample(idx, temp, xs=None, ps=None, gen=None):
+        """Play games on word indices idx (into xs/ps, default the training words),
+        sampling letters from pi."""
+        xs = tr_x if xs is None else xs
+        ps = tr_pres if ps is None else ps
+        w, pres = xs[idx], ps[idx]
+        n = len(idx)
+        guessed = torch.zeros_like(pres)
+        rank = torch.full((n, NL), NL, dtype=torch.long, device=dev)
+        nt = torch.zeros(n, dtype=torch.long, device=dev)
+        misses = torch.zeros(n, dtype=torch.long, device=dev)
+        done = torch.zeros(n, dtype=torch.bool, device=dev)
+        won = torch.zeros(n, dtype=torch.bool, device=dev)
+        for turn in range(NL):
+            if done.all():
+                break
+            X, POS, SEG, wrong, *_ = make_inputs(w, pres, guessed)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits, _ = model(X, POS, SEG, wrong)
+            logp = policy_logp(logits, X, SEG, guessed, n, temp)
+            probs = logp.exp()
+            g = torch.multinomial(probs, 1, generator=gen).squeeze(1)
+            act = ~done
+            rank[act, g[act]] = turn
+            nt += act.long()
+            guessed[act, g[act]] = True
+            misses += (act & ~pres.gather(1, g[:, None]).squeeze(1)).long()
+            solved = (pres & ~guessed).sum(1) == 0
+            won |= act & solved & (misses < 6)
+            done |= solved | (misses >= 6)
+        return rank, nt, won
+
+    @torch.no_grad()
+    def sampled_winrate(ws, temp, reps, chunk=8192, seed=0):
+        """Win rate of the sampled policy: reps sampled games per word, averaged."""
+        model.eval()
+        xs, ps = encode(ws)
+        idx_all = torch.arange(len(ws), device=dev).repeat(reps)
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        wins = 0
+        for i in range(0, len(idx_all), chunk):
+            _, _, won = play_sample(idx_all[i : i + chunk], temp, xs, ps, gen)
+            wins += won.sum().item()
+        return wins / len(idx_all)
+
+    def full_eval(prefix):
+        out = {}
+        for split, ws, reps in (("oos", oos_words, 8), ("test", test_words, 4)):
+            for k, v in winrate(ws).items():
+                out[f"{prefix}{split}/win_{k}"] = v
+            out[f"{prefix}{split}/win_sample"] = sampled_winrate(ws, grpo_temp, reps)
+        model.eval()
+        return out
+
+    def grpo_loop():
+        best, best_step, best_mode = -1.0, -1, ""
+        ref = HangmanNet().to(dev)
+        ref.load_state_dict(model.state_dict())
+        ref.eval().requires_grad_(False)
+        model.eval()  # no dropout: the sampling and the updated policy must match
+        t_last = time.time()
+        for step in range(steps + 1):
+            if step % eval_every == 0 or step == steps:
+                wr = winrate(val_words)
+                wr["sample"] = sampled_winrate(val_words, grpo_temp, grpo_eval_reps)
+                model.eval()
+                log = {f"val/win_{k}": v for k, v in wr.items()}
+                # select on whichever way of playing wins more: greedy (the mean
+                # rule is the policy's argmax) or sampling from the policy
+                mode = max(("mean", "sample"), key=lambda m: wr[m])
+                if wr[mode] > best:
+                    best, best_step, best_mode = wr[mode], step, mode
+                    torch.save(model.state_dict(), f"/runs/{name}/best.pt")
+                log["val/best_win"] = best
+                wandb.log(log, step=step)
+                print(f"step {step} | {log}", flush=True)
+                t_last = time.time()
+                if step == steps:
+                    break
+
+            # 1) rollouts: grpo_group sampled games for each of grpo_words words
+            words_np = np_rng.integers(len(train_words), size=grpo_words)
+            games_np = np.repeat(words_np, grpo_group)
+            rank, nt, won = play_sample(torch.from_numpy(games_np).to(dev), grpo_temp)
+            r = won.float().view(grpo_words, grpo_group)
+            std = r.std(1, keepdim=True)
+            adv = torch.where(
+                std > 1e-6, (r - r.mean(1, keepdim=True)) / (std + 1e-6), 0.0
+            )
+            adv = adv.view(-1)
+            nz = adv != 0
+            n_nz = int(nz.sum())
+            stats = {
+                "grpo/sample_win": won.float().mean().item(),
+                "grpo/frac_games_with_signal": n_nz / len(adv),
+                "grpo/turns": nt.float().mean().item(),
+            }
+            lr = lr_at(step)
+            for gp in opt.param_groups:
+                gp["lr"] = lr
+            if n_nz == 0:
+                wandb.log(stats, step=step + 1)
+                continue
+
+            # 2) sample decision states uniformly from games with signal
+            gid = torch.nonzero(nz).squeeze(1)
+            pick = torch.multinomial(nt[gid].float(), batch_size, replacement=True)
+            g = gid[pick]
+            t = (torch.rand(batch_size, device=dev) * nt[g]).long()
+            g_np = g.cpu().numpy()
+            idx, row, off = sample_layout(games_np[g_np])
+            w, pres = tr_x[idx], tr_pres[idx]
+            guessed = rank[g] < t[:, None]
+            action = (rank[g] == t[:, None]).float().argmax(1)
+            X, POS, SEG, wrong, Wt, guessed, set_target, keep = make_inputs(
+                w, pres, guessed, row, off, R, P
+            )
+
+            # 3) policy gradient with group-normalized advantages + exact KL to the start
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits, _ = cmodel(X, POS, SEG, wrong)
+                with torch.no_grad():
+                    ref_logits, _ = ref(X, POS, SEG, wrong)
+            logp = policy_logp(logits, X, SEG, guessed, batch_size, grpo_temp)
+            ref_logp = policy_logp(ref_logits, X, SEG, guessed, batch_size, grpo_temp)
+            lp_a = logp.gather(1, action[:, None]).squeeze(1)
+            k = keep.float()
+            pg = -(adv[g] * lp_a * k).sum() / k.sum()
+            # Guessed letters have logp = -inf. Zero them before subtracting: masking
+            # after the fact (torch.where) still backpropagates NaN from -inf - -inf.
+            pexp = logp.exp()  # exactly 0 for guessed letters
+            lq = logp.masked_fill(guessed, 0.0)
+            lr_ = ref_logp.masked_fill(guessed, 0.0)
+            kl = ((pexp * (lq - lr_)).sum(1) * k).sum() / k.sum()
+            ent = -((pexp * lq).sum(1) * k).sum() / k.sum()
+            loss = pg + grpo_beta * kl
+            opt.zero_grad(set_to_none=True)
+            if not torch.isfinite(loss):
+                print(f"step {step}: non-finite loss, update skipped", flush=True)
+                continue
+            loss.backward()
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+            if (step + 1) % 10 == 0:
+                torch.cuda.synchronize()
+                now = time.time()
+                stats.update(
+                    {
+                        "grpo/pg_loss": pg.item(),
+                        "grpo/kl": kl.item(),
+                        "grpo/entropy": ent.item(),
+                        "train/lr": lr,
+                        "train/grad_norm": norm.item(),
+                        "perf/s_per_step": (now - t_last) / 10,
+                    }
+                )
+                t_last = now
+            wandb.log(stats, step=step + 1)
+
+        torch.save(model.state_dict(), f"/runs/{name}/final.pt")
+        final = {"best_step": best_step, "best_mode": best_mode}
+        final.update(full_eval("last/"))
+        model.load_state_dict(torch.load(f"/runs/{name}/best.pt"))
+        final.update(full_eval(""))
+        final["n_test"] = len(test_words)
+        for kk, v in final.items():
+            run.summary[kk] = v
+        print("FINAL", final, flush=True)
+        runs.commit()
+        url = run.url
+        run.finish()
+        return {"url": url, **final}
+
     # fixed validation batch of simulated states
     va_x, va_pres = encode(val_words)
     vgen = torch.Generator(device=dev).manual_seed(1234)
@@ -466,6 +666,8 @@ def train(
     print("W&B:", run.url, "| params:", f"{n_params:,}", flush=True)
 
     os.makedirs(f"/runs/{name}", exist_ok=True)
+    if grpo:
+        return grpo_loop()
     best, best_step = -1.0, -1
     t_last, step_last = None, 0
     # per-log-window accumulators (GPU counters avoid a sync every step)
@@ -622,8 +824,16 @@ def main(
     max_lr: float = 6e-4,
     warmup: int = 200,
     rollout_every: int = 500,
+    grpo: bool = False,
+    grpo_beta: float = 0.02,
+    grpo_temp: float = 1.0,
+    grpo_eval_reps: int = 4,
 ):
     r = train.remote(
+        grpo=grpo,
+        grpo_beta=grpo_beta,
+        grpo_temp=grpo_temp,
+        grpo_eval_reps=grpo_eval_reps,
         name=name,
         steps=steps,
         eval_every=eval_every,
