@@ -73,7 +73,20 @@ Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights 
 
 ## Citation
 
-If you use this work, please cite it via [`CITATION.cff`](CITATION.cff).
+If you use this work, please cite it:
+
+```bibtex
+@software{weill2026hangmansolver,
+  author  = {Weill, Charles},
+  title   = {Hangman Solver},
+  year    = {2026},
+  version = {2.0.0},
+  url     = {https://github.com/cweill/hangman-solver},
+  license = {MIT}
+}
+```
+
+The same details are in [`CITATION.cff`](CITATION.cff), which GitHub's "Cite this repository" button reads.
 
 ## License
 
