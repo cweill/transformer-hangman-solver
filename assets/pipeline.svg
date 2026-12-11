@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="168" viewBox="0 0 800 168" role="img" aria-labelledby="t d">
+<title id='t'>How the models are built</title>
+<desc id='d'>Trexquant words: 227,300 words; then Simulated games: on the GPU; then Training: nanochat transformer, 24k steps × 5 seeds; then GRPO: self-play on win/loss, 2,000 steps; then Averaging: rescale each model, average log-probs.</desc>
+<style>
+  .bg{fill:#ffffff} .card{fill:#f9f9f9;stroke:#e3e3e3} .key{fill:#257de0}
+  .t1{fill:#191919} .t2{fill:#666666} .keyt{fill:#ffffff} .keys{fill:#e6f0fc}
+  .arrow{stroke:#9c9c9c;stroke-width:2;fill:none} .head{fill:#9c9c9c}
+  @media (prefers-color-scheme: dark){
+    .bg{fill:#191919} .card{fill:#0b0b0b;stroke:#333333} .key{fill:#338ced}
+    .t1{fill:#efefef} .t2{fill:#9c9c9c} .keyt{fill:#0b0b0b} .keys{fill:#0b0b0b}
+  }
+</style>
+<rect class="bg" width="800" height="168" rx="12"/>
+<text x="400.0" y="32" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="middle">How the models are built</text>
+<rect class="card" x="12.0" y="56" width="136" height="84" rx="8"/>
+<text x="80.0" y="86" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="middle">Trexquant words</text>
+<text x="80.0" y="108" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">227,300 words</text>
+<path class="arrow" d="M152.0 98.0 H162.0"/>
+<path class="head" d="M161.0 92.0 L161.0 104.0 L169.0 98.0 Z"/>
+<rect class="card" x="172.0" y="56" width="136" height="84" rx="8"/>
+<text x="240.0" y="86" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="middle">Simulated games</text>
+<text x="240.0" y="108" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">on the GPU</text>
+<path class="arrow" d="M312.0 98.0 H322.0"/>
+<path class="head" d="M321.0 92.0 L321.0 104.0 L329.0 98.0 Z"/>
+<rect class="key" x="332.0" y="56" width="136" height="84" rx="8"/>
+<text x="400.0" y="86" class="keyt" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="middle">Training</text>
+<text x="400.0" y="108" class="keys" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">nanochat transformer,</text>
+<text x="400.0" y="124" class="keys" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">24k steps × 5 seeds</text>
+<path class="arrow" d="M472.0 98.0 H482.0"/>
+<path class="head" d="M481.0 92.0 L481.0 104.0 L489.0 98.0 Z"/>
+<rect class="card" x="492.0" y="56" width="136" height="84" rx="8"/>
+<text x="560.0" y="86" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="middle">GRPO</text>
+<text x="560.0" y="108" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">self-play on win/loss,</text>
+<text x="560.0" y="124" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">2,000 steps</text>
+<path class="arrow" d="M632.0 98.0 H642.0"/>
+<path class="head" d="M641.0 92.0 L641.0 104.0 L649.0 98.0 Z"/>
+<rect class="card" x="652.0" y="56" width="136" height="84" rx="8"/>
+<text x="720.0" y="86" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="middle">Averaging</text>
+<text x="720.0" y="108" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">rescale each model,</text>
+<text x="720.0" y="124" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">average log-probs</text>
+</svg>

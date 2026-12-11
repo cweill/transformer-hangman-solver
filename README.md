@@ -16,17 +16,7 @@ The model sees a partly revealed word, with `_` for hidden letters, plus the set
 
 ![How one guess is made: the board t r a _ _ _ o r _ e r with wrong guesses i and l goes into the transformer, which gives letter probabilities for each hidden slot; averaged over the slots, n ranks first, so the player guesses n. Probabilities are illustrative.](assets/how-it-works.svg)
 
-How the models are built:
-
-```mermaid
-flowchart LR
-  A["Trexquant word list<br/>227,300 words"] --> B["Simulated games<br/>on the GPU"]
-  B --> C["Packed training rows"]
-  C --> D["nanochat transformer<br/>24k steps × 5 seeds"]
-  D --> E["GRPO fine-tuning<br/>self-play on win/loss"]
-  E --> F["Rescale each model,<br/>average log-probabilities"]
-  F --> G["Player"]
-```
+![How the models are built: Trexquant words (227,300) → simulated games on the GPU → nanochat transformer, 24k steps × 5 seeds → GRPO self-play on win/loss, 2,000 steps → rescale each model and average log-probabilities.](assets/pipeline.svg)
 
 The recipe:
 
