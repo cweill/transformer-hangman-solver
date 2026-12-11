@@ -87,11 +87,10 @@ def train(
     grpo_const_lr: bool = False,  # hold max_lr after warmup instead of cosine decay
     grpo_pack_rollout: bool = False,  # pack + compile rollouts (~15% faster per step,
     # but ~6 min of compiling up front: only worth it on long runs)
-    grpo_cudagraph: bool = False,  # replay CUDA graphs of the rollout forward pass
-    # (games padded to a few fixed batch/width buckets, one graph each)
-    grpo_cudagraph_compile: bool = False,  # as --grpo-cudagraph, but graphs of a
-    # torch.compile'd forward (one dynamic-shape compile, fuses the bandwidth-bound
-    # elementwise ops that dominate the rollout)
+    grpo_cudagraph_compile: bool = False,  # rollouts replay CUDA graphs of a
+    # torch.compile'd forward (one dynamic-shape compile fuses the bandwidth-bound
+    # elementwise ops that dominate the rollout; games padded to fixed buckets).
+    # ~2x faster GRPO steps after ~90 s of compiling and capture up front
     grpo_bench: int = 0,  # benchmark only: eager vs CUDA-graph rollouts, then this
     # many GRPO steps each way (no evals, no W&B); see grpo_benchmark()
     dataset: str = "nltk",  # nltk (original split) or trexquant (see data_trexquant/)
@@ -971,8 +970,8 @@ def train(
     # in make_inputs) per op. Instead each turn's games are padded to a fixed
     # (games, width) bucket, one word per row as in the eager path, copied into that
     # bucket's static buffers, and a CUDA graph of state_tensors -> model ->
-    # policy_logp is replayed. Graphs are captured lazily, one per bucket used, and
-    # share one memory pool (they are replayed one at a time on one stream). The
+    # policy_logp is replayed. grpo_loop captures every bucket up front (larger
+    # batches, e.g. evaluation, capture theirs on first use); graphs share one memory pool (they are replayed one at a time on one stream). The
     # weights are read in place, so optimizer updates are seen by later replays.
     GRAPH_B = [64, 128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
     GRAPH_B += [6144, 8192]  # sampled_winrate plays 8192 games at a time
@@ -1060,8 +1059,8 @@ def train(
             return st["out"][:n]
 
     graphed = None
-    if grpo_cudagraph or grpo_cudagraph_compile:
-        graphed = GraphedPolicy(compiled=grpo_cudagraph_compile)
+    if grpo_cudagraph_compile:
+        graphed = GraphedPolicy(compiled=True)
 
     @torch.no_grad()
     def play_sample(
@@ -1069,7 +1068,7 @@ def train(
     ):
         """Play games on word indices idx (into xs/ps, default the training words),
         sampling letters from pi. use_graph: replay CUDA graphs of the forward pass
-        (default --grpo-cudagraph[-compile]; a GraphedPolicy picks which graphs). Benchmark/testing only: u (NL,n,NL) uniforms
+        (default --grpo-cudagraph-compile; a GraphedPolicy picks which graphs). Benchmark/testing only: u (NL,n,NL) uniforms
         pick letters by Gumbel-max instead of torch.multinomial (u = None and
         temp = 0 is not supported; pass u to compare two implementations exactly);
         record also returns each turn's log-prob of the chosen letter (n,NL)."""
@@ -1736,7 +1735,6 @@ def main(
     grpo_ent: float = 0.0,
     grpo_const_lr: bool = False,
     grpo_pack_rollout: bool = False,
-    grpo_cudagraph: bool = False,
     grpo_cudagraph_compile: bool = False,
     grpo_bench: int = 0,
     backbone: str = "gpt",
@@ -1760,7 +1758,6 @@ def main(
         grpo_ent=grpo_ent,
         grpo_const_lr=grpo_const_lr,
         grpo_pack_rollout=grpo_pack_rollout,
-        grpo_cudagraph=grpo_cudagraph,
         grpo_cudagraph_compile=grpo_cudagraph_compile,
         grpo_bench=grpo_bench,
         backbone=backbone,
