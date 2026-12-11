@@ -89,6 +89,9 @@ def train(
     # but ~6 min of compiling up front: only worth it on long runs)
     grpo_cudagraph: bool = False,  # replay CUDA graphs of the rollout forward pass
     # (games padded to a few fixed batch/width buckets, one graph each)
+    grpo_cudagraph_compile: bool = False,  # as --grpo-cudagraph, but graphs of a
+    # torch.compile'd forward (one dynamic-shape compile, fuses the bandwidth-bound
+    # elementwise ops that dominate the rollout)
     grpo_bench: int = 0,  # benchmark only: eager vs CUDA-graph rollouts, then this
     # many GRPO steps each way (no evals, no W&B); see grpo_benchmark()
     dataset: str = "nltk",  # nltk (original split) or trexquant (see data_trexquant/)
@@ -976,8 +979,11 @@ def train(
     GRAPH_P = [8, 10, 12, 14, 16, 18, 20, 22, 24, T]
 
     class GraphedPolicy:
-        def __init__(s):
+        def __init__(s, compiled=False):
             s.graphs, s.pool, s.capture_s = {}, None, 0.0
+            # compiled: torch.compile the captured function once with symbolic
+            # shapes (fuses the elementwise ops), then graph it per bucket as before
+            s.fn = torch.compile(s._logp, dynamic=True) if compiled else s._logp
 
         def _logp(s, w, pres, guessed, temp):
             Bb, Pb = w.shape
@@ -1001,11 +1007,11 @@ def train(
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):  # warm up (cuBLAS/SDPA workspaces)
                 for _ in range(2):
-                    s._logp(st["w"], st["pres"], st["guessed"], temp)
+                    s.fn(st["w"], st["pres"], st["guessed"], temp)
             torch.cuda.current_stream().wait_stream(side)
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=s.pool):
-                st["out"] = s._logp(st["w"], st["pres"], st["guessed"], temp)
+                st["out"] = s.fn(st["w"], st["pres"], st["guessed"], temp)
             if s.pool is None:
                 s.pool = g.pool()
             st["graph"] = g
@@ -1034,7 +1040,9 @@ def train(
             st["graph"].replay()
             return st["out"][:n]
 
-    graphed = GraphedPolicy() if (grpo_cudagraph or grpo_bench) else None
+    graphed = None
+    if grpo_cudagraph or grpo_cudagraph_compile:
+        graphed = GraphedPolicy(compiled=grpo_cudagraph_compile)
 
     @torch.no_grad()
     def play_sample(
@@ -1042,13 +1050,16 @@ def train(
     ):
         """Play games on word indices idx (into xs/ps, default the training words),
         sampling letters from pi. use_graph: replay CUDA graphs of the forward pass
-        (default --grpo-cudagraph). Benchmark/testing only: u (NL,n,NL) uniforms
+        (default --grpo-cudagraph[-compile]; a GraphedPolicy picks which graphs). Benchmark/testing only: u (NL,n,NL) uniforms
         pick letters by Gumbel-max instead of torch.multinomial (u = None and
         temp = 0 is not supported; pass u to compare two implementations exactly);
         record also returns each turn's log-prob of the chosen letter (n,NL)."""
         xs = tr_x if xs is None else xs
         ps = tr_pres if ps is None else ps
-        use_graph = grpo_cudagraph if use_graph is None else use_graph
+        if use_graph is None:
+            use_graph = graphed is not None
+        pol = use_graph if isinstance(use_graph, GraphedPolicy) else graphed
+        use_graph = bool(use_graph)
         w, pres = xs[idx], ps[idx]
         n = len(idx)
         guessed = torch.zeros_like(pres)
@@ -1069,7 +1080,7 @@ def train(
             wa, pa, ga = w[a], pres[a], guessed[a]
             logp = None
             if use_graph:
-                logp = graphed(
+                logp = pol(
                     w, pres, guessed, a, len(a), L_np[a.cpu().numpy()].max(), temp
                 )
             if logp is None:
@@ -1354,9 +1365,12 @@ def train(
         return {"url": url, **final}
 
     def grpo_benchmark():
-        """Eager vs CUDA-graph rollouts on the same word batches: steady-state time
-        per rollout, capture time, peak memory, a same-uniforms correctness check,
-        then grpo_bench GRPO steps each way from the same start."""
+        """Eager vs CUDA-graph rollouts (plain and of a compiled forward) on the same
+        word batches: steady-state time per rollout, capture/compile time, peak
+        memory, a same-uniforms correctness check, a profile of one rollout, then
+        grpo_bench GRPO steps each way from the same start."""
+        from torch.profiler import ProfilerActivity, profile
+
         model.eval()
         init_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
         brng = np.random.default_rng(seed + 1)
@@ -1367,19 +1381,13 @@ def train(
             for _ in range(12)
         ]
         res = {"games_per_rollout": grpo_words * grpo_group}
+        modes = [
+            ("eager", False),
+            ("graph", GraphedPolicy()),
+            ("graph_compiled", GraphedPolicy(compiled=True)),
+        ]
 
-        def timed(use_graph, reps=2):
-            ts = []
-            for _ in range(reps):
-                for b in batches:
-                    torch.cuda.synchronize()
-                    t0 = time.time()
-                    play_sample(b, grpo_temp, use_graph=use_graph)
-                    torch.cuda.synchronize()
-                    ts.append(time.time() - t0)
-            return ts
-
-        for mode, ug in (("eager", False), ("graph", True)):
+        for mode, ug in modes:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             m0 = torch.cuda.memory_allocated()
@@ -1389,8 +1397,15 @@ def train(
             res[f"{mode}/first_rollout_s"] = time.time() - t0
             for b in batches:  # warm pass: every bucket these batches need
                 play_sample(b, grpo_temp, use_graph=ug)
-            cap0 = graphed.capture_s
-            ts = timed(ug)
+            cap0 = ug.capture_s if ug else 0.0
+            ts = []
+            for _ in range(2):
+                for b in batches:
+                    torch.cuda.synchronize()
+                    t0 = time.time()
+                    play_sample(b, grpo_temp, use_graph=ug)
+                    torch.cuda.synchronize()
+                    ts.append(time.time() - t0)
             res[f"{mode}/rollout_s_mean"] = float(np.mean(ts))
             res[f"{mode}/rollout_s_median"] = float(np.median(ts))
             res[f"{mode}/rollout_s_min"] = float(np.min(ts))
@@ -1398,53 +1413,50 @@ def train(
             res[f"{mode}/peak_mem_above_start_gb"] = (
                 torch.cuda.max_memory_allocated() - m0
             ) / 2**30
-            res[f"{mode}/reserved_gb"] = torch.cuda.memory_reserved() / 2**30
             if ug:
-                res["graph/capture_s_total"] = graphed.capture_s
-                res["graph/capture_s_during_timing"] = graphed.capture_s - cap0
-                res["graph/n_graphs"] = len(graphed.graphs)
-                res["graph/buckets"] = sorted(k[:2] for k in graphed.graphs)
+                res[f"{mode}/capture_s_total"] = ug.capture_s
+                res[f"{mode}/capture_s_during_timing"] = ug.capture_s - cap0
+                res[f"{mode}/n_graphs"] = len(ug.graphs)
             print(
                 mode, {k: v for k, v in res.items() if k.startswith(mode)}, flush=True
             )
 
         # correctness: the same uniforms through both paths (Gumbel-max), then
         # greedy (all u equal: argmax of logp)
-        for k, kind in enumerate(["sample", "sample", "sample", "greedy"]):
-            b = batches[k]
-            ugen = torch.Generator(device=dev).manual_seed(100 + k)
-            u = torch.rand(NL, len(b), NL, device=dev, generator=ugen)
-            u = u.clamp(1e-6, 1 - 1e-6) if kind == "sample" else torch.full_like(u, 0.5)
-            re_, ne, we, le = play_sample(
-                b, grpo_temp, use_graph=False, u=u, record=True
-            )
-            rg, ng, wg, lg = play_sample(b, grpo_temp, use_graph=True, u=u, record=True)
-            same = (re_ == rg).all(1)  # identical guess sequence
-            turn = torch.arange(NL, device=dev)[None]
-            on = same[:, None] & (turn < ne[:, None])
-            d = (le - lg).abs()[on]
-            # first turn where a game diverged (if any): compare up to there
-            first = torch.where(re_ != rg, torch.minimum(re_, rg), NL).min(1).values
-            on2 = turn < torch.minimum(ne, first)[:, None]
-            d2 = (le - lg).abs()[on2]
-            r = {
-                "games_same_guesses": same.float().mean().item(),
-                "won_equal": (we == wg).float().mean().item(),
-                "win_eager": we.float().mean().item(),
-                "win_graph": wg.float().mean().item(),
-                "turns_eager": ne.float().mean().item(),
-                "turns_graph": ng.float().mean().item(),
-                "max_abs_dlogp_same_games": d.max().item() if d.numel() else 0.0,
-                "max_abs_dlogp_before_divergence": d2.max().item(),
-                "mean_abs_dlogp": d2.mean().item(),
-            }
-            res[f"check{k}_{kind}"] = r
-            print(f"check {k} {kind}", r, flush=True)
+        for mode, ug in modes[1:]:
+            for k, kind in enumerate(["sample", "sample", "sample", "greedy"]):
+                b = batches[k]
+                ugen = torch.Generator(device=dev).manual_seed(100 + k)
+                u = torch.rand(NL, len(b), NL, device=dev, generator=ugen)
+                if kind == "sample":
+                    u = u.clamp(1e-6, 1 - 1e-6)
+                else:
+                    u = torch.full_like(u, 0.5)
+                re_, ne, we, le = play_sample(
+                    b, grpo_temp, use_graph=False, u=u, record=True
+                )
+                rg, ng, wg, lg = play_sample(
+                    b, grpo_temp, use_graph=ug, u=u, record=True
+                )
+                same = (re_ == rg).all(1)  # identical guess sequence
+                turn = torch.arange(NL, device=dev)[None]
+                # compare log-probs up to the first turn where a game diverged
+                first = torch.where(re_ != rg, torch.minimum(re_, rg), NL).min(1).values
+                on = turn < torch.minimum(ne, first)[:, None]
+                d = (le - lg).abs()[on]
+                r = {
+                    "games_same_guesses": same.float().mean().item(),
+                    "won_equal": (we == wg).float().mean().item(),
+                    "win_eager": we.float().mean().item(),
+                    "win_graph": wg.float().mean().item(),
+                    "max_abs_dlogp": d.max().item(),
+                    "mean_abs_dlogp": d.mean().item(),
+                }
+                res[f"{mode}/check{k}_{kind}"] = r
+                print(f"{mode} check {k} {kind}", r, flush=True)
 
         # where the rollout's time goes: GPU kernel time vs wall time, top kernels
-        from torch.profiler import ProfilerActivity, profile
-
-        for mode, ug in (("eager", False), ("graph", True)):
+        for mode, ug in modes:
             torch.cuda.synchronize()
             with profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
@@ -1464,17 +1476,18 @@ def train(
                 flush=True,
             )
             print(
-                pr.key_averages().table(sort_by="cuda_time_total", row_limit=25),
+                pr.key_averages().table(sort_by="cuda_time_total", row_limit=12),
                 flush=True,
             )
 
-        # full GRPO steps, both ways from the same weights, words and seed
+        # full GRPO steps, each way from the same weights, words and seed
         rng_state = np_rng.bit_generator.state
-        for mode, ug in (("eager", False), ("graph", True)):
+        for mode, ug in modes:
             model.load_state_dict(init_sd)
             opt.state.clear()
             np_rng.bit_generator.state = rng_state
             torch.manual_seed(seed)
+            cap0 = ug.capture_s if ug else 0.0
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             bt = grpo_loop(bench_steps=grpo_bench, use_graph=ug)
@@ -1484,14 +1497,18 @@ def train(
             res[f"{mode}/grpo_step_s_mean"] = float(st.mean())
             res[f"{mode}/grpo_step_s_median"] = float(np.median(st))
             res[f"{mode}/grpo_rollout_s_mean"] = float(ro.mean())
+            res[f"{mode}/grpo_rollout_s_median"] = float(np.median(ro))
             res[f"{mode}/grpo_rollout_frac"] = float(ro.sum() / st.sum())
             res[f"{mode}/grpo_peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+            if ug:
+                res[f"{mode}/grpo_capture_s_in_loop"] = ug.capture_s - cap0
+                res[f"{mode}/n_graphs_final"] = len(ug.graphs)
             print(
-                mode, "grpo", {k: v for k, v in res.items() if "grpo_" in k}, flush=True
+                mode,
+                "grpo",
+                {k: v for k, v in res.items() if k.startswith(mode + "/grpo")},
+                flush=True,
             )
-        if graphed is not None:
-            res["graph/n_graphs_final"] = len(graphed.graphs)
-            res["graph/capture_s_final"] = graphed.capture_s
         print("BENCH", res, flush=True)
         return res
 
@@ -1684,6 +1701,7 @@ def main(
     grpo_const_lr: bool = False,
     grpo_pack_rollout: bool = False,
     grpo_cudagraph: bool = False,
+    grpo_cudagraph_compile: bool = False,
     grpo_bench: int = 0,
     backbone: str = "gpt",
     seed: int = 0,
@@ -1707,6 +1725,7 @@ def main(
         grpo_const_lr=grpo_const_lr,
         grpo_pack_rollout=grpo_pack_rollout,
         grpo_cudagraph=grpo_cudagraph,
+        grpo_cudagraph_compile=grpo_cudagraph_compile,
         grpo_bench=grpo_bench,
         backbone=backbone,
         seed=seed,
