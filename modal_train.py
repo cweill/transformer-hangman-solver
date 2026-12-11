@@ -11,6 +11,13 @@ Changes vs. the notebook model (70.40% oos / 70.09% test_dictionary):
   Training packs several words per row (attention blocked between words) to avoid
   computing on padding; --pack False gives one word per row padded to 25.
 
+--backbone nanochat swaps in Karpathy's nanochat transformer, made bidirectional:
+rotary positions (restarting per word), QK-norm, ReLU^2, no biases, parameter-free
+RMSNorm, untied softcapped lm_head, resid/x0 lambdas, value embeddings, backout, and
+the Muon/AdamW optimizer with nanochat's batch-scaled LRs and warmup/flat/warmdown
+schedule. GRPO fine-tuning uses plain AdamW (--max-lr) for either backbone.
+Checkpoints are loaded with whichever backbone their keys belong to.
+
 Run:  MODAL_PROFILE=videh uvx modal run --detach modal_train.py [--steps N --name NAME]
 """
 
@@ -70,8 +77,22 @@ def train(
     grpo_pack_rollout: bool = False,  # pack + compile rollouts (~15% faster per step,
     # but ~6 min of compiling up front: only worth it on long runs)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
+    backbone: str = "gpt",  # "gpt" (the original) or "nanochat"
+    # nanochat-only (supervised training); defaults are nanochat's, LRs before scaling
+    lr_scale: float = -1.0,  # batch LR factor; -1 = nanochat rule sqrt(tokens/2^19)
+    matrix_lr: float = 0.02,  # Muon
+    embedding_lr: float = 0.3,
+    unembedding_lr: float = 0.008,
+    scalar_lr: float = 0.5,
+    muon_wd_ref: float = 0.28,  # reference Muon WD, scaled by batch and horizon
+    wd_horizon: int = 0,  # steps assumed by the Muon WD horizon rule (0 = steps)
+    warmdown_ratio: float = 0.65,
+    final_lr_frac: float = 0.05,
+    value_embeds: bool = True,
+    rope_base: float = 10000.0,
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
+    assert backbone in ("gpt", "nanochat"), backbone
     if grpo:
         batch_size = grpo_states  # the packing grid is sized for one update's states
         # states are drawn in proportion to game length, which favours longer words
@@ -322,13 +343,301 @@ def train(
             pooled = (pooled / cnt.clamp(min=1)[:, None])[:M].to(h.dtype)
             return logits, s.set_head(pooled)
 
-    model = HangmanNet().to(dev)
+    # ---------------- model (nanochat backbone, bidirectional) ----------------
+    head_dim = n_embd // n_head
+
+    def rmsnorm(x):  # parameter-free RMSNorm
+        return F.rms_norm(x, (x.size(-1),))
+
+    def has_ve(i):  # alternating layers, last layer always included
+        return value_embeds and i % 2 == (n_layer - 1) % 2
+
+    def apply_rotary_emb(x, cos, sin):  # x: (B,T,H,D); cos/sin: (B,T,1,D/2)
+        d = x.shape[3] // 2
+        x1, x2 = x[..., :d], x[..., d:]
+        return torch.cat([x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos], 3)
+
+    class NCAttn(nn.Module):
+        def __init__(s, i):
+            super().__init__()
+            s.c_q = nn.Linear(n_embd, n_embd, bias=False)
+            s.c_k = nn.Linear(n_embd, n_embd, bias=False)
+            s.c_v = nn.Linear(n_embd, n_embd, bias=False)
+            s.c_proj = nn.Linear(n_embd, n_embd, bias=False)
+            s.ve_gate = nn.Linear(12, n_head, bias=False) if has_ve(i) else None
+            s.drop = nn.Dropout(dropout)
+
+        def forward(s, x, ve, cos_sin, attn_mask):
+            B, T, C = x.shape
+            q = s.c_q(x).view(B, T, n_head, head_dim)
+            k = s.c_k(x).view(B, T, n_head, head_dim)
+            v = s.c_v(x).view(B, T, n_head, head_dim)
+            if ve is not None:  # value residual (ResFormer), gated per head
+                gate = 3 * torch.sigmoid(s.ve_gate(x[..., :12]))
+                v = v + gate.unsqueeze(-1) * ve.view(B, T, n_head, head_dim)
+            cos, sin = cos_sin
+            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+            q, k = rmsnorm(q) * 1.2, rmsnorm(k) * 1.2  # QK norm
+            q, k, v = (z.transpose(1, 2) for z in (q, k, v))
+            # bidirectional within a word: the segment mask replaces is_causal
+            y = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, dropout_p=dropout if s.training else 0.0
+            )
+            return s.drop(s.c_proj(y.transpose(1, 2).reshape(B, T, C)))
+
+    class NCMLP(nn.Module):
+        def __init__(s):
+            super().__init__()
+            s.c_fc = nn.Linear(n_embd, 4 * n_embd, bias=False)
+            s.c_proj = nn.Linear(4 * n_embd, n_embd, bias=False)
+            s.drop = nn.Dropout(dropout)
+
+        def forward(s, x):
+            return s.drop(s.c_proj(F.relu(s.c_fc(x)).square()))
+
+    class NCBlock(nn.Module):
+        def __init__(s, i):
+            super().__init__()
+            s.attn = NCAttn(i)
+            s.mlp = NCMLP()
+
+        def forward(s, x, ve, cos_sin, attn_mask):
+            x = x + s.attn(rmsnorm(x), ve, cos_sin, attn_mask)
+            return x + s.mlp(rmsnorm(x))
+
+    class NCHangmanNet(nn.Module):
+        def __init__(s):
+            super().__init__()
+            s.wte = nn.Embedding(29, n_embd)
+            s.wrong_proj = nn.Linear(NL, n_embd, bias=False)
+            s.drop = nn.Dropout(dropout)
+            s.h = nn.ModuleList([NCBlock(i) for i in range(n_layer)])
+            s.lm_head = nn.Linear(n_embd, 29, bias=False)
+            s.set_head = nn.Linear(n_embd, NL)
+            s.resid_lambdas = nn.Parameter(torch.ones(n_layer))
+            s.x0_lambdas = nn.Parameter(torch.zeros(n_layer))
+            s.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
+            s.value_embeds = nn.ModuleDict(
+                {str(i): nn.Embedding(29, n_embd) for i in range(n_layer) if has_ve(i)}
+            )
+            ch = torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
+            freqs = torch.outer(torch.arange(T, dtype=torch.float32), rope_base**-ch)
+            s.register_buffer("cos", freqs.cos(), persistent=False)  # (T, D/2)
+            s.register_buffer("sin", freqs.sin(), persistent=False)
+            s.init_weights()
+
+        @torch.no_grad()
+        def init_weights(s):  # nanochat's init
+            nn.init.normal_(s.wte.weight, 0.0, 0.8)
+            nn.init.normal_(s.wrong_proj.weight, 0.0, 0.8 / NL**0.5)
+            nn.init.normal_(s.lm_head.weight, 0.0, 0.001)
+            nn.init.normal_(s.set_head.weight, 0.0, 0.001)
+            nn.init.zeros_(s.set_head.bias)
+            b = 3**0.5 * n_embd**-0.5
+            for blk in s.h:
+                for m in (blk.attn.c_q, blk.attn.c_k, blk.attn.c_v):
+                    nn.init.uniform_(m.weight, -b, b)
+                nn.init.zeros_(blk.attn.c_proj.weight)
+                nn.init.uniform_(blk.mlp.c_fc.weight, -b * 0.4, b * 0.4)
+                nn.init.zeros_(blk.mlp.c_proj.weight)
+                if blk.attn.ve_gate is not None:
+                    nn.init.uniform_(blk.attn.ve_gate.weight, 0.0, 0.02)
+            for i in range(n_layer):
+                s.resid_lambdas[i] = 1.15 - 0.10 * i / max(n_layer - 1, 1)
+                s.x0_lambdas[i] = 0.20 - 0.15 * i / max(n_layer - 1, 1)
+            s.backout_lambda.fill_(0.2)
+            for ve in s.value_embeds.values():
+                nn.init.uniform_(ve.weight, -b, b)
+
+        def forward(s, X, POS, SEG, wrong):
+            """X, POS, SEG: (R,P) grid; SEG = word id per slot (-1 = padding).
+            wrong: (M,NL) per word. Returns slot logits (R,P,29), set logits (M,NL)."""
+            M = wrong.shape[0]
+            valid = SEG >= 0
+            seg = SEG.clamp(min=0)
+            h = s.wte(X) + s.wrong_proj(wrong)[seg] * valid[..., None]
+            h = s.drop(rmsnorm(h))
+            # rotary positions restart at 0 for each word (POS), so packing is exact
+            cos_sin = (s.cos[POS][:, :, None, :], s.sin[POS][:, :, None, :])
+            # attend only within the same word; padding slots attend to themselves
+            eye = torch.eye(X.shape[1], dtype=torch.bool, device=X.device)
+            attn_mask = (SEG[:, :, None] == SEG[:, None, :]) & valid[:, None, :]
+            attn_mask = (attn_mask | eye)[:, None]
+            x0, x_back = h, None
+            for i, blk in enumerate(s.h):
+                h = s.resid_lambdas[i] * h + s.x0_lambdas[i] * x0
+                ve = s.value_embeds[str(i)](X) if str(i) in s.value_embeds else None
+                h = blk(h, ve, cos_sin, attn_mask)
+                if i == n_layer // 2:
+                    x_back = h
+            h = rmsnorm(h - s.backout_lambda * x_back)
+            logits = s.lm_head(h).float()
+            logits = 15 * torch.tanh(logits / 15)  # softcap
+            # per-word mean pooling; padding goes to a dummy row M
+            idx = torch.where(valid, SEG, M).view(-1)
+            hv = h.reshape(-1, h.shape[-1]).float()
+            pooled = torch.zeros(M + 1, h.shape[-1], device=h.device).index_add_(
+                0, idx, hv
+            )
+            cnt = torch.zeros(M + 1, device=h.device).index_add_(
+                0, idx, torch.ones_like(idx, dtype=torch.float)
+            )
+            pooled = (pooled / cnt.clamp(min=1)[:, None])[:M].to(h.dtype)
+            return logits, s.set_head(pooled)
+
+    # ---------------- MuonAdamW (single GPU port of nanochat/optim.py) ----------------
+    polar_express_coeffs = [
+        (8.156554524902461, -22.48329292557795, 15.878769915207462),
+        (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+        (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+        (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+        (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+    ]
+
+    @torch.compile(dynamic=False, fullgraph=True)
+    def adamw_step_fused(
+        p, grad, exp_avg, exp_avg_sq, step_t, lr_t, b1_t, b2_t, eps_t, wd_t
+    ):
+        p.mul_(1 - lr_t * wd_t)
+        exp_avg.lerp_(grad, 1 - b1_t)
+        exp_avg_sq.lerp_(grad.square(), 1 - b2_t)
+        bias1 = 1 - b1_t**step_t
+        bias2 = 1 - b2_t**step_t
+        denom = (exp_avg_sq / bias2).sqrt() + eps_t
+        p.add_(exp_avg / denom * (-lr_t / bias1))
+
+    @torch.compile(dynamic=False, fullgraph=True)
+    def muon_step_fused(
+        g, params, mbuf, vbuf, mom_t, lr_t, wd_t, b2_t, ns_steps: int, red_dim: int
+    ):
+        mbuf.lerp_(g, 1 - mom_t)  # Nesterov momentum
+        g = g.lerp_(mbuf, mom_t)
+        X = g.bfloat16()
+        target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
+        row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        X = X * (target / row_norm).to(X.dtype)  # MuonEq row equilibration
+        X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
+        if g.size(-2) > g.size(-1):
+            for a, b, c in polar_express_coeffs[:ns_steps]:
+                A = X.mT @ X
+                X = a * X + X @ (b * A + c * (A @ A))
+        else:
+            for a, b, c in polar_express_coeffs[:ns_steps]:
+                A = X @ X.mT
+                X = a * X + (b * A + c * (A @ A)) @ X
+        g = X.to(params.dtype)
+        tn = min(g.size(-2), g.size(-1)) ** 0.5  # Muon+ renormalization
+        g = g * (tn / g.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6))
+        v_mean = g.square().mean(
+            dim=red_dim, keepdim=True
+        )  # NorMuon variance reduction
+        n_red = g.size(red_dim)
+        v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * n_red).sqrt()
+        vbuf.lerp_(v_mean, 1 - b2_t)
+        step_size = vbuf.clamp_min(1e-10).rsqrt()
+        v_norm_new = (
+            ((v_mean * n_red) * step_size.square())
+            .sum(dim=(-2, -1), keepdim=True)
+            .sqrt()
+        )
+        g = g * (step_size * (v_norm / v_norm_new.clamp_min(1e-10)))
+        mask = (g * params) >= 0  # cautious weight decay
+        params.sub_(lr_t * g + lr_t * wd_t * params * mask)
+
+    class MuonAdamW(torch.optim.Optimizer):
+        def __init__(s, param_groups):
+            super().__init__(param_groups, defaults={})
+            cpu = lambda: torch.tensor(0.0, dtype=torch.float32, device="cpu")
+            s._t = {k: cpu() for k in "step lr b1 b2 eps wd mom".split()}
+
+        @torch.no_grad()
+        def step(s):
+            t = s._t
+            for g in s.param_groups:
+                if g["kind"] == "adamw":
+                    for p in g["params"]:
+                        if p.grad is None:
+                            continue
+                        st = s.state[p]
+                        if not st:
+                            st["step"] = 0
+                            st["m"] = torch.zeros_like(p)
+                            st["v"] = torch.zeros_like(p)
+                        st["step"] += 1
+                        t["step"].fill_(st["step"])
+                        t["lr"].fill_(g["lr"])
+                        t["b1"].fill_(g["betas"][0])
+                        t["b2"].fill_(g["betas"][1])
+                        t["eps"].fill_(g["eps"])
+                        t["wd"].fill_(g["weight_decay"])
+                        adamw_step_fused(
+                            p,
+                            p.grad,
+                            st["m"],
+                            st["v"],
+                            t["step"],
+                            t["lr"],
+                            t["b1"],
+                            t["b2"],
+                            t["eps"],
+                            t["wd"],
+                        )
+                else:
+                    ps = g["params"]
+                    shape = ps[0].shape
+                    st = s.state[ps[0]]
+                    if not st:
+                        st["m"] = torch.zeros(len(ps), *shape, device=ps[0].device)
+                        vs = (
+                            (len(ps), shape[-2], 1)
+                            if shape[-2] >= shape[-1]
+                            else (len(ps), 1, shape[-1])
+                        )
+                        st["v"] = torch.zeros(vs, device=ps[0].device)
+                    red_dim = -1 if shape[-2] >= shape[-1] else -2
+                    grads = torch.stack([p.grad for p in ps])
+                    stacked = torch.stack(ps)
+                    t["mom"].fill_(g["momentum"])
+                    t["b2"].fill_(g["beta2"])
+                    t["lr"].fill_(g["lr"] * max(1.0, shape[-2] / shape[-1]) ** 0.5)
+                    t["wd"].fill_(g["weight_decay"])
+                    muon_step_fused(
+                        grads,
+                        stacked,
+                        st["m"],
+                        st["v"],
+                        t["mom"],
+                        t["lr"],
+                        t["wd"],
+                        t["b2"],
+                        g["ns_steps"],
+                        red_dim,
+                    )
+                    torch._foreach_copy_(ps, list(stacked.unbind(0)))
+
+    def build_net(sd=None):
+        """A model of the backbone sd's keys belong to (default: --backbone)."""
+        nanochat = backbone == "nanochat" if sd is None else "wpe.weight" not in sd
+        net = (NCHangmanNet if nanochat else HangmanNet)().to(dev)
+        if sd is not None:
+            net.load_state_dict(sd)
+        return net
+
     if init_from:
         runs.reload()
-        model.load_state_dict(torch.load(init_from, map_location=dev))
+        sd = torch.load(init_from, map_location=dev)
+        ck = "gpt" if "wpe.weight" in sd else "nanochat"
+        assert ck == backbone, f"{init_from} is a {ck} checkpoint; pass --backbone {ck}"
+        model = build_net(sd)
         print("initialized from", init_from, flush=True)
+    else:
+        model = build_net()
     n_params = sum(p.numel() for p in model.parameters())
-    n_params_noemb = n_params - model.wpe.weight.numel()
+    if backbone == "gpt":
+        n_params_noemb = n_params - model.wpe.weight.numel()
+    else:  # matmul params per position: blocks + lm_head (as nanochat counts them)
+        n_params_noemb = sum(p.numel() for p in model.h.parameters())
+        n_params_noemb += model.lm_head.weight.numel()
 
     # PaLM-style FLOPs per computed position at padded length L: 6N + 12*n_layer*E*L.
     # MFU counts every computed position, padding included (the GPU does that work);
@@ -341,24 +650,127 @@ def train(
     # compiled graph each, so allow more cached graphs than the default 8.
     torch._dynamo.config.cache_size_limit = 64
 
-    decay = [p for p in model.parameters() if p.dim() >= 2]
-    nodecay = [p for p in model.parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": weight_decay},
-            {"params": nodecay, "weight_decay": 0.0},
-        ],
-        lr=max_lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
-        fused=True,
-    )
+    if backbone == "gpt" or grpo:  # AdamW + warmup/cosine (absolute LR)
+        decay = [p for p in model.parameters() if p.dim() >= 2]
+        nodecay = [p for p in model.parameters() if p.dim() < 2]
+        opt = torch.optim.AdamW(
+            [
+                {"params": decay, "weight_decay": weight_decay},
+                {"params": nodecay, "weight_decay": 0.0},
+            ],
+            lr=max_lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            fused=True,
+        )
 
-    def lr_at(it):
-        if it < warmup:
-            return max_lr * (it + 1) / warmup
-        r = min(1.0, (it - warmup) / max(1, steps - warmup))
-        return 0.1 * max_lr + 0.5 * (1 + math.cos(math.pi * r)) * 0.9 * max_lr
+        def lr_at(it):
+            if it < warmup:
+                return max_lr * (it + 1) / warmup
+            r = min(1.0, (it - warmup) / max(1, steps - warmup))
+            return 0.1 * max_lr + 0.5 * (1 + math.cos(math.pi * r)) * 0.9 * max_lr
+
+        def set_lr(it):
+            lr = lr_at(it)
+            for gp in opt.param_groups:
+                gp["lr"] = lr
+            return lr
+
+        grad_clip = 1.0
+    else:
+        # nanochat's optimizer split and batch-size scaling (base_train.py / gpt.py)
+        tok_per_step = batch_size * float(tr_len_np.mean())
+        B_REF = 2**19
+        bscale = lr_scale if lr_scale > 0 else (tok_per_step / B_REF) ** 0.5
+        dscale = (n_embd / 768) ** -0.5  # AdamW LRs scale with 1/sqrt(d_model)
+        # Muon WD: lambda_ref * sqrt(B/B_ref) * (D_ref/D); D_ref = 12 * d12 scaling params
+        D_REF = 12 * (12 * 12 * 768**2 + 768 * 32768)
+        # wd_horizon: steps used for D (default: steps); short probes pass 24000 so they
+        # use the full run's WD instead of a huge one
+        D = tok_per_step * (wd_horizon if wd_horizon > 0 else steps)
+        muon_wd = muon_wd_ref * (tok_per_step / B_REF) ** 0.5 * D_REF / D
+        print(f"lr batch scale {bscale:.4f}, muon wd {muon_wd:.4f}", flush=True)
+        matrix_params = list(model.h.parameters())
+        ve_gates = [
+            p for p in matrix_params if p.shape[-1] == 12
+        ]  # tiny gates -> AdamW
+        matrix_params = [p for p in matrix_params if p.shape[-1] != 12]
+        adam = lambda ps, lr, betas, wd: dict(
+            kind="adamw", params=ps, lr=lr, betas=betas, eps=1e-10, weight_decay=wd
+        )
+        groups = [
+            adam(
+                [model.lm_head.weight, *model.set_head.parameters()],
+                unembedding_lr * bscale * dscale,
+                (0.8, 0.96),
+                0.01,
+            ),
+            adam(
+                [model.wte.weight, model.wrong_proj.weight],
+                embedding_lr * bscale * dscale,
+                (0.8, 0.995),
+                0.001,
+            ),
+            adam([model.resid_lambdas], scalar_lr * 0.01 * bscale, (0.8, 0.95), 0.05),
+            adam([model.x0_lambdas], scalar_lr * bscale, (0.96, 0.95), 0.0),
+            adam([model.backout_lambda, *ve_gates], 0.2, (0.8, 0.95), 0.0),
+        ]
+        if value_embeds:
+            groups.append(
+                adam(
+                    list(model.value_embeds.parameters()),
+                    embedding_lr * bscale * dscale * 0.5,
+                    (0.8, 0.995),
+                    0.01,
+                )
+            )
+        for shape in sorted({tuple(p.shape) for p in matrix_params}):
+            groups.append(
+                dict(
+                    kind="muon",
+                    params=[p for p in matrix_params if tuple(p.shape) == shape],
+                    lr=matrix_lr * bscale,
+                    momentum=0.95,
+                    ns_steps=5,
+                    beta2=0.9,
+                    weight_decay=muon_wd,
+                )
+            )
+        assert sum(len(g["params"]) for g in groups) == len(list(model.parameters()))
+        opt = MuonAdamW(groups)
+        for gp in opt.param_groups:
+            gp["initial_lr"] = gp["lr"]
+
+        def lr_at(it):
+            """LR multiplier: linear warmup, flat, linear warmdown to final_lr_frac."""
+            wd_iters = round(warmdown_ratio * steps)
+            if it < warmup:
+                return (it + 1) / warmup
+            if it <= steps - wd_iters:
+                return 1.0
+            prog = (steps - it) / wd_iters
+            return prog + (1 - prog) * final_lr_frac
+
+        def set_lr(it):
+            """Applies nanochat's LR, Muon momentum and Muon WD schedules; returns LR mult."""
+            mult = lr_at(it)
+            wd_start = steps - round(warmdown_ratio * steps)
+            if it < 400:
+                mom = 0.85 + (0.97 - 0.85) * it / 400
+            elif it >= wd_start:
+                mom = 0.97 + (0.90 - 0.97) * (it - wd_start) / max(1, steps - wd_start)
+            else:
+                mom = 0.97
+            for gp in opt.param_groups:
+                gp["lr"] = gp["initial_lr"] * mult
+                if gp["kind"] == "muon":
+                    gp["momentum"] = mom
+                    gp["weight_decay"] = (
+                        muon_wd * 0.5 * (1 + math.cos(math.pi * it / steps))
+                    )
+            return mult
+
+        grad_clip = float("inf")  # nanochat: no clipping (the norm is still logged)
 
     def losses(m, X, POS, SEG, wrong, Wt, guessed, set_target, keep):
         logits, set_logits = m(X, POS, SEG, wrong)
@@ -592,8 +1004,7 @@ def train(
             paths = [q.strip() for q in group.split(",") if q.strip()]
             for q in paths:
                 if q not in cache:
-                    m = HangmanNet().to(dev).eval()
-                    m.load_state_dict(torch.load(q, map_location=dev))
+                    m = build_net(torch.load(q, map_location=dev)).eval()
                     cache[q] = m
             model = Ensemble([cache[q] for q in paths]).eval()
             tag = "+".join(q.split("/")[2] for q in paths)
@@ -612,8 +1023,7 @@ def train(
 
     def grpo_loop():
         best, best_step, best_mode = -1.0, -1, ""
-        ref = HangmanNet().to(dev)
-        ref.load_state_dict(model.state_dict())
+        ref = build_net(model.state_dict())
         ref.eval().requires_grad_(False)
         model.eval()  # no dropout: the sampling and the updated policy must match
         t_last, t_roll = time.time(), 0.0
@@ -812,9 +1222,7 @@ def train(
             win_hidden.zero_()
             win_dropped.zero_()
 
-        lr = lr_at(step)
-        for gp in opt.param_groups:
-            gp["lr"] = lr
+        lr = set_lr(step)  # nanochat: a multiplier on each group's peak LR
         k = int(round(onpolicy_frac * batch_size)) if buf is not None else 0
         if k:
             # one uniformly chosen turn per self-play game, then simulator words
@@ -845,7 +1253,7 @@ def train(
             loss = ce + set_loss_weight * bce
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         opt.step()
 
         if (step + 1) % log_every == 0:
@@ -921,6 +1329,10 @@ def main(
     grpo_ent: float = 0.0,
     grpo_const_lr: bool = False,
     grpo_pack_rollout: bool = False,
+    backbone: str = "gpt",
+    seed: int = 0,
+    lr_scale: float = -1.0,
+    wd_horizon: int = 0,
 ):
     r = train.remote(
         grpo=grpo,
@@ -930,6 +1342,10 @@ def main(
         grpo_ent=grpo_ent,
         grpo_const_lr=grpo_const_lr,
         grpo_pack_rollout=grpo_pack_rollout,
+        backbone=backbone,
+        seed=seed,
+        lr_scale=lr_scale,
+        wd_horizon=wd_horizon,
         name=name,
         steps=steps,
         eval_every=eval_every,
