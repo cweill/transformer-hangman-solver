@@ -82,6 +82,8 @@ def train(
     # but ~6 min of compiling up front: only worth it on long runs)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
     eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --ensemble
+    ensemble_combs: str = "prob",  # how --ensemble combines members: prob, logprob,
+    # calprob, callogprob ("cal": each member temperature-fitted on validation first)
     backbone: str = "gpt",  # "gpt" (the original) or "nanochat"
     # nanochat-only (supervised training); defaults are nanochat's, LRs before scaling
     lr_scale: float = -1.0,  # batch LR factor; -1 = nanochat rule sqrt(tokens/2^19)
@@ -1005,18 +1007,43 @@ def train(
         return out
 
     class Ensemble(nn.Module):
-        """Averages members' letter probabilities (returned as log-probs, so the
-        softmax in winrate recovers the average) and their set-head logits."""
+        """Combines members' letter distributions, each optionally divided by a
+        temperature first. comb="prob" averages probabilities; comb="logprob"
+        averages log-probabilities (a renormalized geometric mean). Returns
+        log-probs, so the softmax in winrate recovers the combination. Set-head
+        logits are averaged."""
 
-        def __init__(s, members):
+        def __init__(s, members, temps=None, comb="prob"):
             super().__init__()
             s.members = nn.ModuleList(members)
+            s.temps = temps or [1.0] * len(members)
+            s.comb = comb
 
         def forward(s, X, POS, SEG, wrong):
             outs = [m(X, POS, SEG, wrong) for m in s.members]
-            p = torch.stack([o[0].float().softmax(-1) for o in outs]).mean(0)
+            lp = torch.stack(
+                [(o[0].float() / t).log_softmax(-1) for o, t in zip(outs, s.temps)]
+            )
+            if s.comb == "logprob":
+                out = lp.mean(0)
+            else:
+                out = lp.exp().mean(0).clamp(min=1e-12).log()
             sl = torch.stack([o[1].float() for o in outs]).mean(0)
-            return p.clamp(min=1e-12).log(), sl
+            return out, sl
+
+    @torch.no_grad()
+    def fit_temp(m):
+        """Temperature minimizing the member's letter cross-entropy on hidden slots
+        of the fixed validation batch (simulated game states of validation words)."""
+        X, POS, SEG, wrong, Wt = val_batch[:5]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits, _ = m(X, POS, SEG, wrong)
+        hid = X == 1
+        lg, y = logits[hid].float(), Wt[hid]
+        grid = torch.linspace(0.3, 3.0, 55).tolist()
+        ces = [F.cross_entropy(lg / t, y).item() for t in grid]
+        i = min(range(len(grid)), key=ces.__getitem__)
+        return grid[i], ces[i], F.cross_entropy(lg, y).item()
 
     def ensemble_eval():
         nonlocal model
@@ -1028,18 +1055,30 @@ def train(
                 if q not in cache:
                     m = build_net(torch.load(q, map_location=dev)).eval()
                     cache[q] = m
-            model = Ensemble([cache[q] for q in paths]).eval()
             tag = "+".join(q.split("/")[2] for q in paths)
             rules = tuple(eval_rules.split(","))
-            res = {
-                **{f"oos/win_{k}": v for k, v in winrate(oos_words, rules).items()},
-                **{f"test/win_{k}": v for k, v in winrate(test_words, rules).items()},
-            }
-            print(f"ENSEMBLE {tag} | {res}", flush=True)
-            for k, v in res.items():
-                run.summary[f"g{gi}/{k}"] = v
-            run.summary[f"g{gi}/members"] = tag
-            out[tag] = res
+            temps = None
+            for comb in ensemble_combs.split(","):
+                base = comb.removeprefix("cal")
+                if comb.startswith("cal") and temps is None:
+                    fits = [fit_temp(cache[q]) for q in paths]
+                    temps = [f[0] for f in fits]
+                    print(f"TEMPS {tag} | (T, ce at T, ce at 1): {fits}", flush=True)
+                ts = temps if comb.startswith("cal") else None
+                model = Ensemble([cache[q] for q in paths], ts, base).eval()
+                res = {
+                    **{f"val/win_{k}": v for k, v in winrate(val_words, rules).items()},
+                    **{f"oos/win_{k}": v for k, v in winrate(oos_words, rules).items()},
+                    **{
+                        f"test/win_{k}": v
+                        for k, v in winrate(test_words, rules).items()
+                    },
+                }
+                print(f"ENSEMBLE {tag} [{comb}] | {res}", flush=True)
+                for k, v in res.items():
+                    run.summary[f"g{gi}/{comb}/{k}"] = v
+                run.summary[f"g{gi}/members"] = tag
+                out[f"{tag} [{comb}]"] = res
         url = run.url
         run.finish()
         return {"url": url, **out}
@@ -1358,10 +1397,12 @@ def main(
     wd_horizon: int = 0,
     ensemble: str = "",
     eval_rules: str = "mean,pos,set",
+    ensemble_combs: str = "prob",
 ):
     r = train.remote(
         ensemble=ensemble,
         eval_rules=eval_rules,
+        ensemble_combs=ensemble_combs,
         grpo=grpo,
         grpo_beta=grpo_beta,
         grpo_temp=grpo_temp,

@@ -1,8 +1,8 @@
 # Hangman Solver
 
-![Hangman Solver: 79.9% win rate on 10,000 unseen words](assets/social-preview.png)
+![Hangman Solver: 80.0% win rate on 10,000 unseen words](assets/social-preview.png)
 
-**Hangman Solver** is a transformer-based Hangman solver that wins **79.9% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins up to 78.7%.
+**Hangman Solver** is a transformer-based Hangman solver that wins **80.0% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins up to 78.7%.
 
 It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 
@@ -19,7 +19,8 @@ Win rate with 6 wrong guesses allowed. **Test**: `test_dictionary.txt`, 10,000 w
 | nanochat backbone + GRPO, mean of 5 seeds | 78.46% | 78.72% |
 | Average of 5 nanochat seeds | 79.46% | 79.23% |
 | Average of 5 nanochat seeds + 5 GPT seeds, all fine-tuned with GRPO | 79.82% | 80.17% |
-| **Average of 5 nanochat seeds fine-tuned with GRPO** | **79.93%** | **79.93%** |
+| Average of 5 nanochat seeds fine-tuned with GRPO | 79.93% | 79.93% |
+| **Same 5 models, each temperature-rescaled, log-probabilities averaged** | **80.02%** | **80.03%** |
 
 ## How it works
 
@@ -34,6 +35,7 @@ What moved the win rate (test file), in the order it was tried. Changes 1–3 we
 5. **nanochat backbone (+1.25 per model, mean of 5 seeds each):** rotary positions restarting per word, QK-norm, ReLU², RMSNorm, value embeddings, softcapped output, and the Muon optimizer with a warmup/flat/warmdown schedule. Attention is bidirectional within each word.
 6. **Average several models (about +1.3 for 5 seeds).** Averaging the letter probabilities of 5–10 independently seeded models; mixing the two backbones helps most.
 7. **GRPO fine-tuning (+0.3 per nanochat model, all 5 seeds improved; +0.5 when averaged).** On-policy RL on win/loss: 8 sampled games per word, group-normalized advantages, a KL penalty to the starting model, temperature 0.3, and an entropy bonus, for 2,000 steps. Longer GRPO slowly hurts.
+8. **Rescale before averaging (+0.1, +0.36 on validation).** GRPO leaves each model overconfident. Dividing each model's letter scores by a temperature fitted on validation words (1.4–1.5) and then averaging log-probabilities instead of probabilities lifts the 5-model average from 79.93% to 80.02%. The rescaling is chosen on validation only; the test words are never used.
 
 **Packing** makes training about 2× faster: several words share each 32-slot row, with attention blocked between words and positions restarting per word.
 
@@ -58,6 +60,7 @@ uvx modal run --detach modal_train.py --name grpo_s0 --grpo --grpo-temp 0.3 --gr
 # Evaluate an average of checkpoints (comma-separated; ';' separates groups)
 uvx modal run modal_train.py --name eval_avg \
   --ensemble /runs/nanochat_v1_24k/best.pt,/runs/gamestate_v1_24k/best.pt
+# add --ensemble-combs callogprob to rescale each model and average log-probabilities
 ```
 
 Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights & Biases.
