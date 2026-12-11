@@ -14,6 +14,18 @@ Win rate with 6 wrong guesses allowed. **Training**: all 227,300 words of the Tr
 
 The model sees a partly revealed word, with `_` for hidden letters, plus the set of letters already guessed wrong. It predicts a probability for every letter at every hidden slot. The player guesses the unguessed letter with the highest probability averaged over the hidden slots.
 
+How the models are built:
+
+```mermaid
+flowchart LR
+  A["Trexquant word list<br/>227,300 words"] --> B["Simulated games<br/>on the GPU"]
+  B --> C["Packed training rows"]
+  C --> D["nanochat transformer<br/>24k steps × 5 seeds"]
+  D --> E["GRPO fine-tuning<br/>self-play on win/loss"]
+  E --> F["Rescale each model,<br/>average log-probabilities"]
+  F --> G["Player"]
+```
+
 The recipe:
 
 1. **Train on game states, not random masks.** Each step simulates games on the GPU: words are drawn uniformly, letters are guessed in a noisy frequency order, and a random turn of each game becomes a training example.
