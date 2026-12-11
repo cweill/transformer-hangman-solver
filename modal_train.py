@@ -974,13 +974,14 @@ def train(
     # policy_logp is replayed. Graphs are captured lazily, one per bucket used, and
     # share one memory pool (they are replayed one at a time on one stream). The
     # weights are read in place, so optimizer updates are seen by later replays.
-    GRAPH_B = [32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 3072]
-    GRAPH_B += [3584, 4096, 5120, 6144, 7168, 8192]
-    GRAPH_P = [8, 10, 12, 14, 16, 18, 20, 22, 24, T]
+    GRAPH_B = [64, 128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
+    GRAPH_B += [6144, 8192]  # sampled_winrate plays 8192 games at a time
+    GRAPH_P = [12, 16, 20, 24, T]
 
     class GraphedPolicy:
         def __init__(s, compiled=False):
-            s.graphs, s.pool, s.capture_s = {}, None, 0.0
+            s.graphs, s.pool, s.capture_s, s.cap_times = {}, None, 0.0, []
+            s.side = torch.cuda.Stream()  # one warmup stream for every capture
             # compiled: torch.compile the captured function once with symbolic
             # shapes (fuses the elementwise ops), then graph it per bucket as before
             s.fn = torch.compile(s._logp, dynamic=True) if compiled else s._logp
@@ -995,6 +996,7 @@ def train(
                 logits, _ = model(x, POS, SEG, wrong)
             return policy_logp(logits, x, SEG, guessed, Bb, temp)
 
+        @torch.no_grad()  # also when called from precapture
         def _capture(s, Bb, Pb, temp):
             t0 = time.time()
             st = dict(
@@ -1003,7 +1005,7 @@ def train(
                 guessed=torch.zeros(Bb, NL, dtype=torch.bool, device=dev),
             )
             st["w"][:, 0] = 2  # a dummy one-letter word per row for the warmup
-            side = torch.cuda.Stream()
+            side = s.side
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):  # warm up (cuBLAS/SDPA workspaces)
                 for _ in range(2):
@@ -1017,7 +1019,24 @@ def train(
             st["graph"] = g
             torch.cuda.synchronize()
             s.capture_s += time.time() - t0
+            s.cap_times.append((Bb, Pb, round(time.time() - t0, 3)))
+            if grpo_bench:
+                print(
+                    f"captured {Bb}x{Pb} in {time.time() - t0:.2f}s, allocated "
+                    f"{torch.cuda.memory_allocated() / 2**30:.2f} GB, reserved "
+                    f"{torch.cuda.memory_reserved() / 2**30:.2f} GB",
+                    flush=True,
+                )
             return st
+
+        def precapture(s, temp, n_max):
+            """Capture every bucket a rollout of up to n_max games can use, largest
+            first, so training never stalls on a capture."""
+            top = next(b for b in GRAPH_B if b >= n_max)
+            for Bb in reversed([b for b in GRAPH_B if b <= top]):
+                for Pb in reversed(GRAPH_P):
+                    if (Bb, Pb, temp) not in s.graphs:
+                        s.graphs[(Bb, Pb, temp)] = s._capture(Bb, Pb, temp)
 
         def __call__(s, w, pres, guessed, a, n, maxlen, temp):
             """logp (n,NL) for games a (n of them, longest word maxlen); valid only
@@ -1227,6 +1246,14 @@ def train(
         ref = build_net(model.state_dict())
         ref.eval().requires_grad_(False)
         model.eval()  # no dropout: the sampling and the updated policy must match
+        if graphed is not None and not bench_steps:
+            t0 = time.time()
+            graphed.precapture(grpo_temp, grpo_words * grpo_group)
+            print(
+                f"captured {len(graphed.graphs)} rollout graphs in "
+                f"{time.time() - t0:.1f}s",
+                flush=True,
+            )
         t_last, t_roll = time.time(), 0.0
         bt = dict(rollout_s=[], step_s=[])
         for step in range((bench_steps or steps) + 1):
@@ -1392,7 +1419,16 @@ def train(
             torch.cuda.reset_peak_memory_stats()
             m0 = torch.cuda.memory_allocated()
             t0 = time.time()
-            play_sample(batches[0], grpo_temp, use_graph=ug)  # first call: captures
+            if ug:
+                ug.precapture(grpo_temp, grpo_words * grpo_group)
+                res[f"{mode}/precapture_s"] = time.time() - t0
+                res[f"{mode}/precapture_n"] = len(ug.graphs)
+                res[f"{mode}/cap_times"] = list(ug.cap_times)
+                res[f"{mode}/dynamo_stats"] = dict(
+                    torch._dynamo.utils.counters["stats"]
+                )
+            t0 = time.time()
+            play_sample(batches[0], grpo_temp, use_graph=ug)
             torch.cuda.synchronize()
             res[f"{mode}/first_rollout_s"] = time.time() - t0
             for b in batches:  # warm pass: every bucket these batches need
