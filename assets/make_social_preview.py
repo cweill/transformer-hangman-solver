@@ -22,7 +22,12 @@ ax.text(
     80, 540, "Hangman Solver", color=FG, fontsize=50, fontweight="bold", va="center"
 )
 ax.text(
-    80, 478, "A transformer that plays Hangman", color=MUTED, fontsize=22, va="center"
+    80,
+    478,
+    "An ensemble of 5 transformers that plays Hangman",
+    color=MUTED,
+    fontsize=22,
+    va="center",
 )
 
 ax.text(80, 350, WIN, color=ACC, fontsize=96, fontweight="bold", va="center")

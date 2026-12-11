@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: "Hangman Solver"
 abstract: >-
-  A transformer-based Hangman solver trained on simulated game states, with a
+  A Hangman solver: an ensemble of 5 transformers trained on simulated game states, with a
   bidirectional nanochat backbone, GRPO fine-tuning and model averaging. Wins
   80.3% of games on 10,000 English words (from NLTK's word list) that are not in
   its training data, the official Trexquant Hangman word list (227,300 words),

@@ -1,8 +1,8 @@
 # Hangman Solver
 
-**Hangman Solver** is a transformer that wins **80.3% of Hangman games on 10,000 unseen English words**, with the standard 6 wrong guesses allowed. It trains on the official Trexquant Hangman challenge word list (227,300 words) and is tested on English words that are not in that list. A single model wins 78.9% on average.
+**Hangman Solver** is an ensemble of 5 transformers that wins **80.3% of Hangman games on 10,000 unseen English words**, with the standard 6 wrong guesses allowed. It trains on the official Trexquant Hangman challenge word list (227,300 words) and is tested on English words that are not in that list. A single transformer wins 78.9% on average.
 
-It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
+It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and an ensemble that averages 5 independently trained models. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 
 ## Results
 
