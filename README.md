@@ -14,6 +14,8 @@ Win rate with 6 wrong guesses allowed. **Training**: all 227,300 words of the Tr
 
 The model sees a partly revealed word, with `_` for hidden letters, plus the set of letters already guessed wrong. It predicts a probability for every letter at every hidden slot. The player guesses the unguessed letter with the highest probability averaged over the hidden slots.
 
+![How one guess is made: the board t r a _ _ _ o r _ e r with wrong guesses i and l goes into the transformer, which gives letter probabilities for each hidden slot; averaged over the slots, n ranks first, so the player guesses n. Probabilities are illustrative.](assets/how-it-works.svg)
+
 How the models are built:
 
 ```mermaid

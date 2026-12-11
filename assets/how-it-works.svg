@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="580" viewBox="0 0 800 580" role="img" aria-labelledby="t d">
+<title id='t'>How the player picks one guess</title>
+<desc id='d'>Board t r a _ _ _ o r _ e r with wrong guesses i and l goes into the transformer, which gives letter probabilities for each of the four hidden slots. Averaging over the slots ranks n first, so the player guesses n. Probabilities are illustrative.</desc>
+<style>
+  .bg{fill:#ffffff} .card{fill:#f9f9f9;stroke:#e3e3e3}
+  .t1{fill:#191919} .t2{fill:#666666}
+  .tile{fill:#ffffff;stroke:#c9c9c9} .hid{fill:#ffffff;stroke:#257de0;stroke-width:2}
+  .bar{fill:#84b9f3} .pick{fill:#1b64be} .track{fill:#efefef}
+  .arrow{stroke:#9c9c9c;stroke-width:2;fill:none} .head{fill:#9c9c9c}
+  .model{fill:#257de0} .modelt{fill:#ffffff}
+  @media (prefers-color-scheme: dark){
+    .bg{fill:#191919} .card{fill:#0b0b0b;stroke:#333333}
+    .t1{fill:#efefef} .t2{fill:#9c9c9c}
+    .tile{fill:#191919;stroke:#4a4a4a} .hid{fill:#191919;stroke:#338ced}
+    .bar{fill:#1757ac} .pick{fill:#6aabf1} .track{fill:#2a2a2a}
+    .model{fill:#338ced} .modelt{fill:#0b0b0b}
+  }
+</style>
+<rect class="bg" width="800" height="580" rx="12"/>
+<text x="32" y="40" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="start">1. The board</text>
+<rect class="tile" x="118" y="58" width="44" height="52" rx="6"/>
+<text x="140.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">t</text>
+<rect class="tile" x="170" y="58" width="44" height="52" rx="6"/>
+<text x="192.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">r</text>
+<rect class="tile" x="222" y="58" width="44" height="52" rx="6"/>
+<text x="244.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">a</text>
+<rect class="hid" x="274" y="58" width="44" height="52" rx="6"/>
+<text x="296.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">_</text>
+<text x="296.0" y="128" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">slot 4</text>
+<rect class="hid" x="326" y="58" width="44" height="52" rx="6"/>
+<text x="348.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">_</text>
+<text x="348.0" y="128" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">slot 5</text>
+<rect class="hid" x="378" y="58" width="44" height="52" rx="6"/>
+<text x="400.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">_</text>
+<text x="400.0" y="128" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">slot 6</text>
+<rect class="tile" x="430" y="58" width="44" height="52" rx="6"/>
+<text x="452.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">o</text>
+<rect class="tile" x="482" y="58" width="44" height="52" rx="6"/>
+<text x="504.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">r</text>
+<rect class="hid" x="534" y="58" width="44" height="52" rx="6"/>
+<text x="556.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">_</text>
+<text x="556.0" y="128" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">slot 9</text>
+<rect class="tile" x="586" y="58" width="44" height="52" rx="6"/>
+<text x="608.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">e</text>
+<rect class="tile" x="638" y="58" width="44" height="52" rx="6"/>
+<text x="660.0" y="93" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" text-anchor="middle">r</text>
+<text x="400.0" y="152" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="400" text-anchor="middle">wrong guesses: i l</text>
+<path class="arrow" d="M400.0 160 V176"/>
+<path class="head" d="M394.0 175 L406.0 175 L400.0 184 Z"/>
+<rect class="model" x="290.0" y="186" width="220" height="40" rx="8"/>
+<text x="400.0" y="211" class="modelt" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="middle">transformer</text>
+<path class="arrow" d="M400.0 228 V244"/>
+<path class="head" d="M394.0 243 L406.0 243 L400.0 252 Z"/>
+<text x="32" y="274" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="start">2. Letter probabilities at each hidden slot</text>
+<rect class="card" x="32" y="288" width="172" height="104" rx="8"/>
+<text x="44" y="308" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">slot 4</text>
+<text x="46" y="332" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">n</text>
+<rect class="track" x="64" y="320" width="88" height="14" rx="4"/>
+<rect class="pick" x="64" y="320" width="83.9" height="14" rx="4"/>
+<text x="192" y="332" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.62</text>
+<text x="46" y="354" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">s</text>
+<rect class="track" x="64" y="342" width="88" height="14" rx="4"/>
+<rect class="bar" x="64" y="342" width="19.0" height="14" rx="4"/>
+<text x="192" y="354" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.14</text>
+<text x="46" y="376" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">c</text>
+<rect class="track" x="64" y="364" width="88" height="14" rx="4"/>
+<rect class="bar" x="64" y="364" width="10.8" height="14" rx="4"/>
+<text x="192" y="376" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.08</text>
+<rect class="card" x="220" y="288" width="172" height="104" rx="8"/>
+<text x="232" y="308" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">slot 5</text>
+<text x="234" y="332" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">s</text>
+<rect class="track" x="252" y="320" width="88" height="14" rx="4"/>
+<rect class="bar" x="252" y="320" width="65.0" height="14" rx="4"/>
+<text x="380" y="332" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.48</text>
+<text x="234" y="354" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">n</text>
+<rect class="track" x="252" y="342" width="88" height="14" rx="4"/>
+<rect class="pick" x="252" y="342" width="16.2" height="14" rx="4"/>
+<text x="380" y="354" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.12</text>
+<text x="234" y="376" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">c</text>
+<rect class="track" x="252" y="364" width="88" height="14" rx="4"/>
+<rect class="bar" x="252" y="364" width="13.5" height="14" rx="4"/>
+<text x="380" y="376" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.10</text>
+<rect class="card" x="408" y="288" width="172" height="104" rx="8"/>
+<text x="420" y="308" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">slot 6</text>
+<text x="422" y="332" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">f</text>
+<rect class="track" x="440" y="320" width="88" height="14" rx="4"/>
+<rect class="bar" x="440" y="320" width="47.4" height="14" rx="4"/>
+<text x="568" y="332" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.35</text>
+<text x="422" y="354" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">p</text>
+<rect class="track" x="440" y="342" width="88" height="14" rx="4"/>
+<rect class="bar" x="440" y="342" width="27.1" height="14" rx="4"/>
+<text x="568" y="354" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.20</text>
+<text x="422" y="376" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">s</text>
+<rect class="track" x="440" y="364" width="88" height="14" rx="4"/>
+<rect class="bar" x="440" y="364" width="10.8" height="14" rx="4"/>
+<text x="568" y="376" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.08</text>
+<rect class="card" x="596" y="288" width="172" height="104" rx="8"/>
+<text x="608" y="308" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">slot 9</text>
+<text x="610" y="332" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">m</text>
+<rect class="track" x="628" y="320" width="88" height="14" rx="4"/>
+<rect class="bar" x="628" y="320" width="54.2" height="14" rx="4"/>
+<text x="756" y="332" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.40</text>
+<text x="610" y="354" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">p</text>
+<rect class="track" x="628" y="342" width="88" height="14" rx="4"/>
+<rect class="bar" x="628" y="342" width="20.3" height="14" rx="4"/>
+<text x="756" y="354" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.15</text>
+<text x="610" y="376" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="start">d</text>
+<rect class="track" x="628" y="364" width="88" height="14" rx="4"/>
+<rect class="bar" x="628" y="364" width="13.5" height="14" rx="4"/>
+<text x="756" y="376" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="end">0.10</text>
+<path class="arrow" d="M400.0 398 V414"/>
+<path class="head" d="M394.0 413 L406.0 413 L400.0 422 Z"/>
+<text x="32" y="444" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="start">3. Average over the hidden slots; guess the top letter</text>
+<text x="186" y="469" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">n</text>
+<rect class="track" x="200" y="458" width="400" height="12" rx="4"/>
+<rect class="pick" x="200" y="458" width="121.5" height="12" rx="4"/>
+<text x="610" y="469" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="start">0.198</text>
+<text x="186" y="487" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" text-anchor="end">s</text>
+<rect class="track" x="200" y="476" width="400" height="12" rx="4"/>
+<rect class="bar" x="200" y="476" width="110.8" height="12" rx="4"/>
+<text x="610" y="487" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="start">0.180</text>
+<text x="186" y="505" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" text-anchor="end">m</text>
+<rect class="track" x="200" y="494" width="400" height="12" rx="4"/>
+<rect class="bar" x="200" y="494" width="75.4" height="12" rx="4"/>
+<text x="610" y="505" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="start">0.123</text>
+<text x="186" y="523" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" text-anchor="end">f</text>
+<rect class="track" x="200" y="512" width="400" height="12" rx="4"/>
+<rect class="bar" x="200" y="512" width="67.7" height="12" rx="4"/>
+<text x="610" y="523" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="start">0.110</text>
+<text x="186" y="541" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" text-anchor="end">p</text>
+<rect class="track" x="200" y="530" width="400" height="12" rx="4"/>
+<rect class="bar" x="200" y="530" width="64.6" height="12" rx="4"/>
+<text x="610" y="541" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="400" text-anchor="start">0.105</text>
+<text x="660" y="469" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" text-anchor="start">→ guess n</text>
+<text x="784" y="568" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="end">Probabilities are illustrative.</text>
+</svg>
