@@ -1,14 +1,21 @@
 # Hangman Solver
 
-**Hangman Solver** is a transformer that plays Hangman with the standard 6 wrong guesses allowed. It trains on the official Trexquant Hangman challenge word list (227,300 words) and is tested on English words that are not in that list.
+**Hangman Solver** is a transformer that wins **80.3% of Hangman games on 10,000 unseen English words**, with the standard 6 wrong guesses allowed. It trains on the official Trexquant Hangman challenge word list (227,300 words) and is tested on English words that are not in that list. A single model wins 78.9% on average.
 
 It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 
 ## Results
 
-_Training on the Trexquant list is in progress; results will be added here when the runs finish._
-
 Win rate with 6 wrong guesses allowed. **Training**: all 227,300 words of the Trexquant list. **Test**: 10,000 words from [NLTK's English word list](https://www.nltk.org/nltk_data/) that are not in the Trexquant list. **Held-out**: 3,000 more such words. A further 3,000 such words are used for validation (picking checkpoints and fitting rescaling temperatures), never for reporting. At 10k games the standard error is about ±0.4 points. See [`data_trexquant/`](data_trexquant/) for the exact word lists.
+
+| Model | Test | Held-out |
+|---|---|---|
+| nanochat transformer, 24k steps (mean of 5 seeds) | 77.63% | 78.78% |
+| + GRPO fine-tuning (mean of 5 seeds) | 78.88% | 79.79% |
+| Average of the 5 GRPO models | 80.45% | 81.33% |
+| **Same 5 models, each rescaled, log-probabilities averaged** | **80.31%** | **81.70%** |
+
+The last row is the one chosen on validation words (81.43% vs 81.23% for the plain average); on the test words the plain average happens to score 0.14 higher, well within noise.
 
 ## How it works
 
