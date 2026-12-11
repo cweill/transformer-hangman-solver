@@ -9,7 +9,7 @@ abstract: >-
 authors:
   - family-names: Weill
     given-names: Charles
-repository-code: "https://github.com/cweill/transformer-hangman-solver"
+repository-code: "https://github.com/cweill/hangman-solver"
 license: MIT
 version: 1.0.0
 date-released: "2026-12-11"
