@@ -2,13 +2,13 @@
 
 ![Hangman Solver: 80.0% win rate on 10,000 unseen words](assets/social-preview.png)
 
-**Hangman Solver** is a transformer-based Hangman solver that wins **80.0% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins up to 78.7%.
+**Hangman Solver** is a transformer-based Hangman solver that wins **80.0% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on 224k words from [NLTK's English word list](https://www.nltk.org/nltk_data/) and tested on 10k words from the same list that it never saw in training. (This is not the Trexquant Hangman challenge dictionary; a Trexquant-trained version is in progress.) A single model wins up to 78.7%.
 
 It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 
 ## Results
 
-Win rate with 6 wrong guesses allowed. **Test**: `test_dictionary.txt`, 10,000 words, none of them in the 224,377 training words. **Held-out**: 3,000 more words split from the training dictionary and never trained on. At 10k games the standard error is about ±0.4 points.
+Win rate with 6 wrong guesses allowed. Both word lists come from a random split of NLTK's English word list (`generate_dictionaries.py`). **Test**: `test_dictionary.txt`, 10,000 words, none of them in the 224,377 training words. **Held-out**: 3,000 more words split from the training dictionary and never trained on. At 10k games the standard error is about ±0.4 points.
 
 | Model | Test | Held-out |
 |---|---|---|
@@ -71,7 +71,7 @@ Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights 
 - `hangman.ipynb`: the original notebook model (70.40% held-out)
 - `hangman.py`: game implementation and baseline solver
 - `model.pth`: the original notebook model's weights (25.2M parameters)
-- `training_dictionary.txt`: 224,377 training words
+- `training_dictionary.txt`: 224,377 training words (NLTK English word list)
 - `test_dictionary.txt`: 10,000 test words, disjoint from training
 - `generate_dictionaries.py`: builds the dictionaries
 - `assets/`: social preview image and the script that draws it

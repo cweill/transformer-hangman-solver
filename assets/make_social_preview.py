@@ -30,7 +30,7 @@ ax.text(84, 262, "win rate on 10,000 unseen words", color=FG, fontsize=24, va="c
 ax.text(
     84,
     222,
-    "6 wrong guesses allowed · Trexquant 250k dictionary",
+    "6 wrong guesses allowed · NLTK English word list",
     color=MUTED,
     fontsize=17,
     va="center",
