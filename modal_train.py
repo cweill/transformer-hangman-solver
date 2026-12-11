@@ -66,6 +66,9 @@ def train(
     grpo_temp: float = 1.0,  # policy temperature over the "mean" letter scores
     grpo_eval_reps: int = 4,  # sampled games per validation word
     grpo_ent: float = 0.0,  # entropy bonus weight (stops reward rising by sharpening)
+    grpo_const_lr: bool = False,  # hold max_lr after warmup instead of cosine decay
+    grpo_pack_rollout: bool = False,  # pack + compile rollouts (~15% faster per step,
+    # but ~6 min of compiling up front: only worth it on long runs)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
@@ -334,6 +337,9 @@ def train(
         return 6 * n_params_noemb + 12 * n_layer * n_embd * L
 
     cmodel = torch.compile(model, dynamic=False)  # training grid shape is fixed
+    # GRPO rollouts reuse cmodel on a few fixed grid sizes (ROLL_BUCKETS), one
+    # compiled graph each, so allow more cached graphs than the default 8.
+    torch._dynamo.config.cache_size_limit = 64
 
     decay = [p for p in model.parameters() if p.dim() >= 2]
     nodecay = [p for p in model.parameters() if p.dim() < 2]
@@ -481,6 +487,21 @@ def train(
         z = torch.log(mean.clamp(min=1e-8)) / temp
         return z.masked_fill(guessed, -float("inf")).log_softmax(-1)
 
+    # Rollout packing: the games still in play each turn are packed best-fit-decreasing
+    # into P-slot rows, like training batches. The row count is rounded up to a power
+    # of two, so the compiled model sees only a handful of shapes.
+    ROLL_BUCKETS = [2**k for k in range(4, 15)]  # 16 .. 16384 rows
+
+    def roll_layout(lens_np):
+        need = lens_np.sum() / P
+        for Rb in ROLL_BUCKETS:
+            if Rb < need:
+                continue
+            row, off = bfd_pack(lens_np, Rb, P)
+            if (row >= 0).all():
+                return Rb, row, off
+        raise RuntimeError(f"{len(lens_np)} words do not fit {ROLL_BUCKETS[-1]} rows")
+
     @torch.no_grad()
     def play_sample(idx, temp, xs=None, ps=None, gen=None):
         """Play games on word indices idx (into xs/ps, default the training words),
@@ -495,23 +516,36 @@ def train(
         misses = torch.zeros(n, dtype=torch.long, device=dev)
         done = torch.zeros(n, dtype=torch.bool, device=dev)
         won = torch.zeros(n, dtype=torch.bool, device=dev)
+        pack_roll = pack and grpo_pack_rollout
+        if pack_roll:
+            L_np = (w != 0).sum(1).cpu().numpy().astype(np.int64)
         for turn in range(NL):
-            if done.all():
+            # run the model only on games still in play (most end well before NL)
+            a = torch.nonzero(~done).squeeze(1)
+            if len(a) == 0:
                 break
-            X, POS, SEG, wrong, *_ = make_inputs(w, pres, guessed)
+            wa, pa, ga = w[a], pres[a], guessed[a]
+            if pack_roll:
+                Rb, row, off = roll_layout(L_np[a.cpu().numpy()])
+                row = torch.from_numpy(row).to(dev, non_blocking=True)
+                off = torch.from_numpy(off).to(dev, non_blocking=True)
+                X, POS, SEG, wrong, *_ = make_inputs(wa, pa, ga, row, off, Rb, P)
+                net = cmodel
+            else:
+                X, POS, SEG, wrong, *_ = make_inputs(wa, pa, ga)
+                net = model
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits, _ = model(X, POS, SEG, wrong)
-            logp = policy_logp(logits, X, SEG, guessed, n, temp)
-            probs = logp.exp()
-            g = torch.multinomial(probs, 1, generator=gen).squeeze(1)
-            act = ~done
-            rank[act, g[act]] = turn
-            nt += act.long()
-            guessed[act, g[act]] = True
-            misses += (act & ~pres.gather(1, g[:, None]).squeeze(1)).long()
-            solved = (pres & ~guessed).sum(1) == 0
-            won |= act & solved & (misses < 6)
-            done |= solved | (misses >= 6)
+                logits, _ = net(X, POS, SEG, wrong)
+            logp = policy_logp(logits, X, SEG, ga, len(a), temp)
+            g = torch.multinomial(logp.exp(), 1, generator=gen).squeeze(1)
+            rank[a, g] = turn
+            nt[a] += 1
+            ga[torch.arange(len(a), device=dev), g] = True
+            guessed[a] = ga
+            misses[a] += (~pa.gather(1, g[:, None]).squeeze(1)).long()
+            solved = (pa & ~ga).sum(1) == 0
+            won[a] = solved & (misses[a] < 6)
+            done[a] = solved | (misses[a] >= 6)
         return rank, nt, won
 
     @torch.no_grad()
@@ -582,7 +616,7 @@ def train(
         ref.load_state_dict(model.state_dict())
         ref.eval().requires_grad_(False)
         model.eval()  # no dropout: the sampling and the updated policy must match
-        t_last = time.time()
+        t_last, t_roll = time.time(), 0.0
         for step in range(steps + 1):
             if step % eval_every == 0 or step == steps:
                 wr = winrate(val_words)
@@ -598,14 +632,18 @@ def train(
                 log["val/best_win"] = best
                 wandb.log(log, step=step)
                 print(f"step {step} | {log}", flush=True)
-                t_last = time.time()
+                t_last, t_roll = time.time(), 0.0
                 if step == steps:
                     break
 
             # 1) rollouts: grpo_group sampled games for each of grpo_words words
             words_np = np_rng.integers(len(train_words), size=grpo_words)
             games_np = np.repeat(words_np, grpo_group)
+            t0 = time.time()
             rank, nt, won = play_sample(torch.from_numpy(games_np).to(dev), grpo_temp)
+            torch.cuda.synchronize()
+            t_roll += time.time() - t0
+            t0 = time.time()
             r = won.float().view(grpo_words, grpo_group)
             std = r.std(1, keepdim=True)
             adv = torch.where(
@@ -619,7 +657,10 @@ def train(
                 "grpo/frac_games_with_signal": n_nz / len(adv),
                 "grpo/turns": nt.float().mean().item(),
             }
-            lr = lr_at(step)
+            if grpo_const_lr:  # warmup, then hold max_lr (no cosine decay)
+                lr = max_lr * min(1.0, (step + 1) / warmup)
+            else:
+                lr = lr_at(step)
             for gp in opt.param_groups:
                 gp["lr"] = lr
             if n_nz == 0:
@@ -678,9 +719,10 @@ def train(
                         "train/lr": lr,
                         "train/grad_norm": norm.item(),
                         "perf/s_per_step": (now - t_last) / 10,
+                        "perf/rollout_frac": t_roll / (now - t_last),
                     }
                 )
-                t_last = now
+                t_last, t_roll = now, 0.0
             wandb.log(stats, step=step + 1)
 
         torch.save(model.state_dict(), f"/runs/{name}/final.pt")
@@ -877,6 +919,8 @@ def main(
     grpo_temp: float = 1.0,
     grpo_eval_reps: int = 4,
     grpo_ent: float = 0.0,
+    grpo_const_lr: bool = False,
+    grpo_pack_rollout: bool = False,
 ):
     r = train.remote(
         grpo=grpo,
@@ -884,6 +928,8 @@ def main(
         grpo_temp=grpo_temp,
         grpo_eval_reps=grpo_eval_reps,
         grpo_ent=grpo_ent,
+        grpo_const_lr=grpo_const_lr,
+        grpo_pack_rollout=grpo_pack_rollout,
         name=name,
         steps=steps,
         eval_every=eval_every,
