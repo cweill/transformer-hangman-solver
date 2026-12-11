@@ -1,6 +1,6 @@
-# Transformer Hangman Solver
+# Hangman Solver
 
-A transformer-based **Hangman solver** that wins **79.7% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins 78.4%.
+**Hangman Solver** is a transformer-based Hangman solver that wins **79.7% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins 78.4%.
 
 It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 

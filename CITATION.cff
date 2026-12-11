@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
-title: "Transformer Hangman Solver"
+title: "Hangman Solver"
 abstract: >-
   A transformer-based Hangman solver trained on simulated game states, with a
   bidirectional nanochat backbone, GRPO fine-tuning and model averaging. Wins
