@@ -37,20 +37,20 @@ The recipe:
 
 ## Reproduce
 
-Training and evaluation run on Modal. You need a Modal account and a Modal secret holding `WANDB_API_KEY`; set `WANDB_SECRET` to its name if it isn't `cweill-wandb`. Checkpoints go to the Modal volume `hangman-runs`.
+Training and evaluation run on Modal. You need a Modal account and a Modal secret named `wandb` holding `WANDB_API_KEY`. To use a different secret name, copy `.env.example` to `.env` and set `WANDB_SECRET` there. Checkpoints go to the Modal volume `hangman-runs`.
 
 ```bash
 # nanochat backbone, 24k steps (~14 min on one H100); repeat with --seed 1..4
-uvx modal run --detach modal_train.py --name tq_nanochat_s0 --dataset trexquant --backbone nanochat \
+uvx --with python-dotenv modal run --detach modal_train.py --name tq_nanochat_s0 --dataset trexquant --backbone nanochat \
   --steps 24000 --eval-every 2000
 
 # GRPO fine-tuning from a checkpoint (~15 min)
-uvx modal run --detach modal_train.py --name tq_grpo_s0 --dataset trexquant --backbone nanochat \
+uvx --with python-dotenv modal run --detach modal_train.py --name tq_grpo_s0 --dataset trexquant --backbone nanochat \
   --grpo --grpo-temp 0.3 --grpo-ent 0.01 --init-from /runs/tq_nanochat_s0/best.pt \
   --max-lr 1e-5 --warmup 20 --steps 2000 --eval-every 100
 
 # Evaluate an average of checkpoints (comma-separated), rescaled, log-probabilities averaged
-uvx modal run modal_train.py --name tq_eval_avg --dataset trexquant --backbone nanochat \
+uvx --with python-dotenv modal run modal_train.py --name tq_eval_avg --dataset trexquant --backbone nanochat \
   --ensemble /runs/tq_grpo_s0/best.pt,/runs/tq_grpo_s1/best.pt --ensemble-combs callogprob
 ```
 

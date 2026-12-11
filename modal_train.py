@@ -19,8 +19,8 @@ schedule. GRPO fine-tuning uses plain AdamW (--max-lr) for either backbone.
 Checkpoints are loaded with whichever backbone their keys belong to.
 
 Run:  uvx modal run --detach modal_train.py [--steps N --name NAME]
-W&B logging reads a Modal secret holding WANDB_API_KEY, named by the WANDB_SECRET
-environment variable (default "cweill-wandb").
+W&B logging reads a Modal secret holding WANDB_API_KEY, named by WANDB_SECRET
+(default "wandb"), from the environment or a .env file next to this one.
 """
 
 import os
@@ -28,6 +28,11 @@ import os
 import modal
 
 REPO = os.path.dirname(os.path.abspath(__file__)) + "/"
+if modal.is_local():  # the secret is chosen when the app is defined locally
+    from dotenv import load_dotenv
+
+    load_dotenv(REPO + ".env")
+
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("torch==2.7.1", "wandb", "numpy<2", "numba")
@@ -44,7 +49,7 @@ H100_BF16_PEAK_FLOPS = 989.5e12  # dense
 @app.function(
     gpu="H100",
     timeout=4 * 3600,
-    secrets=[modal.Secret.from_name(os.environ.get("WANDB_SECRET", "cweill-wandb"))],
+    secrets=[modal.Secret.from_name(os.environ.get("WANDB_SECRET", "wandb"))],
     volumes={"/runs": runs},
 )
 def train(

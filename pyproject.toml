@@ -13,6 +13,7 @@ dependencies = [
     "numba>=0.61.2",
     "numpy<2",
     "pandas>=2.3.0",
+    "python-dotenv>=1.2.4",
     "regex>=2024.11.6",
     "torch>=2.7.1",
     "tqdm>=4.67.1",
