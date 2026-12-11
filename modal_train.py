@@ -33,6 +33,7 @@ image = (
     .pip_install("torch==2.7.1", "wandb", "numpy<2", "numba")
     .add_local_file(REPO + "training_dictionary.txt", "/data/training_dictionary.txt")
     .add_local_file(REPO + "test_dictionary.txt", "/data/test_dictionary.txt")
+    .add_local_dir(REPO + "data_trexquant", "/data/trexquant")
 )
 app = modal.App("hangman-train", image=image)
 runs = modal.Volume.from_name("hangman-runs", create_if_missing=True)
@@ -80,6 +81,7 @@ def train(
     grpo_const_lr: bool = False,  # hold max_lr after warmup instead of cosine decay
     grpo_pack_rollout: bool = False,  # pack + compile rollouts (~15% faster per step,
     # but ~6 min of compiling up front: only worth it on long runs)
+    dataset: str = "nltk",  # nltk (original split) or trexquant (see data_trexquant/)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
     eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --ensemble
     ensemble_combs: str = "prob",  # how --ensemble combines members: prob, logprob,
@@ -114,24 +116,37 @@ def train(
     torch.manual_seed(seed)
     torch.set_float32_matmul_precision("high")
     dev = "cuda"
-    T = 25  # block size, same as notebook
+    # max word length: 25 as in the notebook; 29 for Trexquant, whose longest words
+    # (e.g. "trinitrophenylmethylnitramine") have 29 letters
+    T = 29 if dataset == "trexquant" else 25
 
-    # ---------------- data: same split as the notebook ----------------
-    words = open("/data/training_dictionary.txt").read().splitlines()
-    random.seed(42)
-    random.shuffle(words)
-    vocab = [".", "_"] + sorted(set("".join(words)))  # '.', '_', '-', a..z  (29)
-    assert len(vocab) == 29
+    # ---------------- data ----------------
+    vocab = [".", "_", "-"] + list("abcdefghijklmnopqrstuvwxyz")  # 29 tokens
     stoi = {c: i for i, c in enumerate(vocab)}
     NL = 27  # guessable chars: '-', a..z  -> letter index = char_id - 2
-    train_words = words[:-6000]
-    oos_words = words[-6000:-3000]  # notebook's "out of sample" split
-    val_words = words[-3000:]  # checkpoint selection
-    test_words = [
-        w
-        for w in open("/data/test_dictionary.txt").read().splitlines()
-        if 0 < len(w) <= T and set(w) <= set(vocab[2:])
-    ]
+    legacy_words = []
+    if dataset == "trexquant":
+        # train/val: the Trexquant challenge list; test/oos: NLTK English words not
+        # in it (see data_trexquant/README.md)
+        rd = lambda n: open(f"/data/trexquant/{n}.txt").read().split()
+        # training words: the official Trexquant list, unchanged
+        train_words, val_words = rd("words_250000_train"), rd("val")
+        oos_words, test_words = rd("oos"), rd("test")
+        legacy_words = rd("legacy_test")  # original test words not in Trexquant
+    else:  # NLTK split, same as the notebook
+        words = open("/data/training_dictionary.txt").read().splitlines()
+        random.seed(42)
+        random.shuffle(words)
+        train_words = words[:-6000]
+        oos_words = words[-6000:-3000]  # notebook's "out of sample" split
+        val_words = words[-3000:]  # checkpoint selection
+        test_words = [
+            w
+            for w in open("/data/test_dictionary.txt").read().splitlines()
+            if 0 < len(w) <= T and set(w) <= set(vocab[2:])
+        ]
+    # extra test splits scored at the end of a run (only for --dataset trexquant)
+    extra_splits = [("legacy", legacy_words)] if legacy_words else []
 
     def encode(ws):
         x = torch.zeros(len(ws), T, dtype=torch.long)
@@ -999,7 +1014,9 @@ def train(
 
     def full_eval(prefix):
         out = {}
-        for split, ws, reps in (("oos", oos_words, 8), ("test", test_words, 4)):
+        splits = [("oos", oos_words, 8), ("test", test_words, 4)]
+        splits += [(n, ws, 4) for n, ws in extra_splits]
+        for split, ws, reps in splits:
             for k, v in winrate(ws).items():
                 out[f"{prefix}{split}/win_{k}"] = v
             out[f"{prefix}{split}/win_sample"] = sampled_winrate(ws, grpo_temp, reps)
@@ -1069,6 +1086,11 @@ def train(
                 res = {
                     **{f"val/win_{k}": v for k, v in winrate(val_words, rules).items()},
                     **{f"oos/win_{k}": v for k, v in winrate(oos_words, rules).items()},
+                    **{
+                        f"{n}/win_{k}": v
+                        for n, ws in extra_splits
+                        for k, v in winrate(ws, rules).items()
+                    },
                     **{
                         f"test/win_{k}": v
                         for k, v in winrate(test_words, rules).items()
@@ -1362,6 +1384,7 @@ def train(
         "best_step": best_step,
         **{f"oos/win_{k}": v for k, v in winrate(oos_words).items()},
         **{f"test/win_{k}": v for k, v in winrate(test_words).items()},
+        **{f"{n}/win_{k}": v for n, ws in extra_splits for k, v in winrate(ws).items()},
         "n_test": len(test_words),
     }
     for k, v in final.items():
@@ -1398,11 +1421,13 @@ def main(
     ensemble: str = "",
     eval_rules: str = "mean,pos,set",
     ensemble_combs: str = "prob",
+    dataset: str = "nltk",
 ):
     r = train.remote(
         ensemble=ensemble,
         eval_rules=eval_rules,
         ensemble_combs=ensemble_combs,
+        dataset=dataset,
         grpo=grpo,
         grpo_beta=grpo_beta,
         grpo_temp=grpo_temp,
