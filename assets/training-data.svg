@@ -1,0 +1,368 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="942" viewBox="0 0 800 942" role="img" aria-labelledby="t d">
+<title id='t'>How training examples are made</title>
+<desc id='d'>1. A game is simulated on a training word, planet: letters are guessed in a noisy frequency order (e, a, r, i, t, ...) until 6 misses or solved, and one turn is sampled: board _ _ a _ e t with wrong guesses r and i. 2. Several sampled states are packed into one row: _ _ a _ e t, then _ a _ (cat, wrong guess e), then padding. Positions restart for each word, and each word's wrong guesses are added to its slots. The loss is taken only at hidden slots, whose targets are p, l, n and c, t; a second head predicts which unguessed letters are in each word. 3. The attention mask lets each slot attend to every slot of its own word, in both directions, and to nothing else; padding attends only to itself.</desc>
+<style>
+  .bg{fill:#ffffff} .card{fill:#f9f9f9;stroke:#e3e3e3}
+  .t1{fill:#191919} .t2{fill:#666666} .tb{fill:#1b64be}
+  .tile{fill:#ffffff;stroke:#c9c9c9} .hid{fill:#ffffff;stroke:#257de0;stroke-width:2}
+  .pad{fill:#efefef;stroke:#e3e3e3} .sel{fill:#e6f0fc;stroke:#257de0}
+  .ans{fill:#f9f9f9;stroke:#9c9c9c;stroke-dasharray:3 2}
+  .on{fill:#257de0} .off{fill:#efefef} .padon{fill:#9c9c9c}
+  .brk{stroke:#9c9c9c;stroke-width:1.5;fill:none}
+  @media (prefers-color-scheme: dark){
+    .bg{fill:#191919} .card{fill:#0b0b0b;stroke:#333333}
+    .t1{fill:#efefef} .t2{fill:#9c9c9c} .tb{fill:#6aabf1}
+    .tile{fill:#191919;stroke:#4a4a4a} .hid{fill:#191919;stroke:#338ced}
+    .pad{fill:#2a2a2a;stroke:#333333} .sel{fill:#10263f;stroke:#338ced}
+    .ans{fill:#0b0b0b;stroke:#666666;stroke-dasharray:3 2}
+    .on{fill:#338ced} .off{fill:#2a2a2a} .padon{fill:#666666}
+  }
+</style>
+<rect class="bg" width="800" height="942" rx="12"/>
+<text x="32" y="40" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="start">1. Simulate a game on a training word: planet</text>
+<text x="32" y="62" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">Letters are guessed in letter-frequency order with random noise, until 6 misses or solved.</text>
+<text x="32" y="80" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">One turn of the game is sampled as the training example.</text>
+<text x="178" y="117" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="end">hidden word</text>
+<rect class="ans" x="190" y="100" width="24" height="24" rx="5"/>
+<text x="202.0" y="116.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">p</text>
+<rect class="ans" x="218" y="100" width="24" height="24" rx="5"/>
+<text x="230.0" y="116.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">l</text>
+<rect class="ans" x="246" y="100" width="24" height="24" rx="5"/>
+<text x="258.0" y="116.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">a</text>
+<rect class="ans" x="274" y="100" width="24" height="24" rx="5"/>
+<text x="286.0" y="116.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">n</text>
+<rect class="ans" x="302" y="100" width="24" height="24" rx="5"/>
+<text x="314.0" y="116.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="ans" x="330" y="100" width="24" height="24" rx="5"/>
+<text x="342.0" y="116.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">t</text>
+<text x="420" y="117" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">(not shown to the model)</text>
+<text x="60" y="150" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">turn</text>
+<text x="120" y="150" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">guess</text>
+<text x="190" y="150" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">board</text>
+<text x="420" y="150" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">wrong guesses</text>
+<text x="60" y="181" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">0</text>
+<rect class="hid" x="190" y="164" width="24" height="24" rx="5"/>
+<text x="202.0" y="180.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="164" width="24" height="24" rx="5"/>
+<text x="230.0" y="180.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="246" y="164" width="24" height="24" rx="5"/>
+<text x="258.0" y="180.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="274" y="164" width="24" height="24" rx="5"/>
+<text x="286.0" y="180.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="302" y="164" width="24" height="24" rx="5"/>
+<text x="314.0" y="180.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="330" y="164" width="24" height="24" rx="5"/>
+<text x="342.0" y="180.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<text x="420" y="181" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">—</text>
+<text x="60" y="211" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="120" y="211" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">e ✓</text>
+<rect class="hid" x="190" y="194" width="24" height="24" rx="5"/>
+<text x="202.0" y="210.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="194" width="24" height="24" rx="5"/>
+<text x="230.0" y="210.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="246" y="194" width="24" height="24" rx="5"/>
+<text x="258.0" y="210.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="274" y="194" width="24" height="24" rx="5"/>
+<text x="286.0" y="210.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="302" y="194" width="24" height="24" rx="5"/>
+<text x="314.0" y="210.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="hid" x="330" y="194" width="24" height="24" rx="5"/>
+<text x="342.0" y="210.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<text x="420" y="211" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">—</text>
+<text x="60" y="241" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="120" y="241" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">a ✓</text>
+<rect class="hid" x="190" y="224" width="24" height="24" rx="5"/>
+<text x="202.0" y="240.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="224" width="24" height="24" rx="5"/>
+<text x="230.0" y="240.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="246" y="224" width="24" height="24" rx="5"/>
+<text x="258.0" y="240.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">a</text>
+<rect class="hid" x="274" y="224" width="24" height="24" rx="5"/>
+<text x="286.0" y="240.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="302" y="224" width="24" height="24" rx="5"/>
+<text x="314.0" y="240.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="hid" x="330" y="224" width="24" height="24" rx="5"/>
+<text x="342.0" y="240.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<text x="420" y="241" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">—</text>
+<text x="60" y="271" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">3</text>
+<text x="120" y="271" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">r ✗</text>
+<rect class="hid" x="190" y="254" width="24" height="24" rx="5"/>
+<text x="202.0" y="270.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="254" width="24" height="24" rx="5"/>
+<text x="230.0" y="270.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="246" y="254" width="24" height="24" rx="5"/>
+<text x="258.0" y="270.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">a</text>
+<rect class="hid" x="274" y="254" width="24" height="24" rx="5"/>
+<text x="286.0" y="270.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="302" y="254" width="24" height="24" rx="5"/>
+<text x="314.0" y="270.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="hid" x="330" y="254" width="24" height="24" rx="5"/>
+<text x="342.0" y="270.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<text x="420" y="271" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">r</text>
+<text x="60" y="301" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">4</text>
+<text x="120" y="301" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">i ✗</text>
+<rect class="hid" x="190" y="284" width="24" height="24" rx="5"/>
+<text x="202.0" y="300.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="284" width="24" height="24" rx="5"/>
+<text x="230.0" y="300.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="246" y="284" width="24" height="24" rx="5"/>
+<text x="258.0" y="300.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">a</text>
+<rect class="hid" x="274" y="284" width="24" height="24" rx="5"/>
+<text x="286.0" y="300.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="302" y="284" width="24" height="24" rx="5"/>
+<text x="314.0" y="300.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="hid" x="330" y="284" width="24" height="24" rx="5"/>
+<text x="342.0" y="300.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<text x="420" y="301" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">r i</text>
+<rect class="sel" x="36" y="311" width="520" height="30" rx="6"/>
+<text x="570" y="331" class="tb" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="start">← sampled turn</text>
+<text x="60" y="331" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">5</text>
+<text x="120" y="331" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">t ✓</text>
+<rect class="hid" x="190" y="314" width="24" height="24" rx="5"/>
+<text x="202.0" y="330.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="314" width="24" height="24" rx="5"/>
+<text x="230.0" y="330.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="246" y="314" width="24" height="24" rx="5"/>
+<text x="258.0" y="330.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">a</text>
+<rect class="hid" x="274" y="314" width="24" height="24" rx="5"/>
+<text x="286.0" y="330.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="302" y="314" width="24" height="24" rx="5"/>
+<text x="314.0" y="330.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="tile" x="330" y="314" width="24" height="24" rx="5"/>
+<text x="342.0" y="330.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">t</text>
+<text x="420" y="331" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">r i</text>
+<text x="60" y="361" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">6</text>
+<text x="120" y="361" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">o ✗</text>
+<rect class="hid" x="190" y="344" width="24" height="24" rx="5"/>
+<text x="202.0" y="360.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="hid" x="218" y="344" width="24" height="24" rx="5"/>
+<text x="230.0" y="360.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="246" y="344" width="24" height="24" rx="5"/>
+<text x="258.0" y="360.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">a</text>
+<rect class="hid" x="274" y="344" width="24" height="24" rx="5"/>
+<text x="286.0" y="360.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">_</text>
+<rect class="tile" x="302" y="344" width="24" height="24" rx="5"/>
+<text x="314.0" y="360.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">e</text>
+<rect class="tile" x="330" y="344" width="24" height="24" rx="5"/>
+<text x="342.0" y="360.9" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" text-anchor="middle">t</text>
+<text x="420" y="361" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="start">r i o</text>
+<text x="60" y="382" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" text-anchor="middle">…</text>
+<text x="32" y="426" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="start">2. Pack several sampled games into one row; predict only the hidden letters</text>
+<text x="67" y="496" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="end">input</text>
+<text x="67" y="536" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="end">position</text>
+<text x="67" y="566" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="end">target</text>
+<rect class="hid" x="79" y="466" width="48" height="44" rx="5"/>
+<text x="103.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">_</text>
+<text x="103.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">0</text>
+<text x="103.0" y="566" class="tb" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" text-anchor="middle">p</text>
+<rect class="hid" x="133" y="466" width="48" height="44" rx="5"/>
+<text x="157.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">_</text>
+<text x="157.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="157.0" y="566" class="tb" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" text-anchor="middle">l</text>
+<rect class="tile" x="187" y="466" width="48" height="44" rx="5"/>
+<text x="211.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">a</text>
+<text x="211.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="211.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<rect class="hid" x="241" y="466" width="48" height="44" rx="5"/>
+<text x="265.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">_</text>
+<text x="265.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">3</text>
+<text x="265.0" y="566" class="tb" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" text-anchor="middle">n</text>
+<rect class="tile" x="295" y="466" width="48" height="44" rx="5"/>
+<text x="319.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">e</text>
+<text x="319.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">4</text>
+<text x="319.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<rect class="tile" x="349" y="466" width="48" height="44" rx="5"/>
+<text x="373.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">t</text>
+<text x="373.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">5</text>
+<text x="373.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<rect class="hid" x="403" y="466" width="48" height="44" rx="5"/>
+<text x="427.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">_</text>
+<text x="427.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">0</text>
+<text x="427.0" y="566" class="tb" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" text-anchor="middle">c</text>
+<rect class="tile" x="457" y="466" width="48" height="44" rx="5"/>
+<text x="481.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">a</text>
+<text x="481.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="481.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<rect class="hid" x="511" y="466" width="48" height="44" rx="5"/>
+<text x="535.0" y="495.0" class="t1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="600" text-anchor="middle">_</text>
+<text x="535.0" y="536" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="535.0" y="566" class="tb" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" text-anchor="middle">t</text>
+<rect class="pad" x="565" y="466" width="48" height="44" rx="5"/>
+<text x="589.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<rect class="pad" x="619" y="466" width="48" height="44" rx="5"/>
+<text x="643.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<rect class="pad" x="673" y="466" width="48" height="44" rx="5"/>
+<text x="697.0" y="566" class="t2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="400" text-anchor="middle">–</text>
+<path class="brk" d="M79 462 V458 H397 V462"/>
+<text x="238.0" y="452" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">word A = planet · wrong guesses r i added to each slot</text>
+<path class="brk" d="M403 462 V458 H559 V462"/>
+<text x="481.0" y="452" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">word B = cat · wrong: e</text>
+<path class="brk" d="M565 462 V458 H721 V462"/>
+<text x="643.0" y="452" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">padding</text>
+<text x="32" y="602" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">The loss is cross-entropy at the hidden slots only (blue targets). A second head predicts, per word,</text>
+<text x="32" y="620" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">which unguessed letters are in it: A → p l n, B → c t.</text>
+<text x="32" y="666" class="t1" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" text-anchor="start">3. Attention mask</text>
+<text x="178.0" y="696" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" text-anchor="middle">A (planet)</text>
+<text x="122" y="758.0" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" text-anchor="end">A (planet)</text>
+<text x="250.0" y="696" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" text-anchor="middle">B (cat)</text>
+<text x="122" y="830.0" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" text-anchor="end">B (cat)</text>
+<text x="298.0" y="696" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" text-anchor="middle">pad</text>
+<text x="122" y="878.0" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" text-anchor="end">pad</text>
+<rect class="on" x="131" y="707" width="14" height="14" rx="2"/>
+<rect class="on" x="147" y="707" width="14" height="14" rx="2"/>
+<rect class="on" x="163" y="707" width="14" height="14" rx="2"/>
+<rect class="on" x="179" y="707" width="14" height="14" rx="2"/>
+<rect class="on" x="195" y="707" width="14" height="14" rx="2"/>
+<rect class="on" x="211" y="707" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="707" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="707" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="707" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="707" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="707" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="707" width="14" height="14" rx="2"/>
+<rect class="on" x="131" y="723" width="14" height="14" rx="2"/>
+<rect class="on" x="147" y="723" width="14" height="14" rx="2"/>
+<rect class="on" x="163" y="723" width="14" height="14" rx="2"/>
+<rect class="on" x="179" y="723" width="14" height="14" rx="2"/>
+<rect class="on" x="195" y="723" width="14" height="14" rx="2"/>
+<rect class="on" x="211" y="723" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="723" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="723" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="723" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="723" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="723" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="723" width="14" height="14" rx="2"/>
+<rect class="on" x="131" y="739" width="14" height="14" rx="2"/>
+<rect class="on" x="147" y="739" width="14" height="14" rx="2"/>
+<rect class="on" x="163" y="739" width="14" height="14" rx="2"/>
+<rect class="on" x="179" y="739" width="14" height="14" rx="2"/>
+<rect class="on" x="195" y="739" width="14" height="14" rx="2"/>
+<rect class="on" x="211" y="739" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="739" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="739" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="739" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="739" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="739" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="739" width="14" height="14" rx="2"/>
+<rect class="on" x="131" y="755" width="14" height="14" rx="2"/>
+<rect class="on" x="147" y="755" width="14" height="14" rx="2"/>
+<rect class="on" x="163" y="755" width="14" height="14" rx="2"/>
+<rect class="on" x="179" y="755" width="14" height="14" rx="2"/>
+<rect class="on" x="195" y="755" width="14" height="14" rx="2"/>
+<rect class="on" x="211" y="755" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="755" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="755" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="755" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="755" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="755" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="755" width="14" height="14" rx="2"/>
+<rect class="on" x="131" y="771" width="14" height="14" rx="2"/>
+<rect class="on" x="147" y="771" width="14" height="14" rx="2"/>
+<rect class="on" x="163" y="771" width="14" height="14" rx="2"/>
+<rect class="on" x="179" y="771" width="14" height="14" rx="2"/>
+<rect class="on" x="195" y="771" width="14" height="14" rx="2"/>
+<rect class="on" x="211" y="771" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="771" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="771" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="771" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="771" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="771" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="771" width="14" height="14" rx="2"/>
+<rect class="on" x="131" y="787" width="14" height="14" rx="2"/>
+<rect class="on" x="147" y="787" width="14" height="14" rx="2"/>
+<rect class="on" x="163" y="787" width="14" height="14" rx="2"/>
+<rect class="on" x="179" y="787" width="14" height="14" rx="2"/>
+<rect class="on" x="195" y="787" width="14" height="14" rx="2"/>
+<rect class="on" x="211" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="787" width="14" height="14" rx="2"/>
+<rect class="off" x="131" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="147" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="163" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="179" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="195" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="211" y="803" width="14" height="14" rx="2"/>
+<rect class="on" x="227" y="803" width="14" height="14" rx="2"/>
+<rect class="on" x="243" y="803" width="14" height="14" rx="2"/>
+<rect class="on" x="259" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="803" width="14" height="14" rx="2"/>
+<rect class="off" x="131" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="147" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="163" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="179" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="195" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="211" y="819" width="14" height="14" rx="2"/>
+<rect class="on" x="227" y="819" width="14" height="14" rx="2"/>
+<rect class="on" x="243" y="819" width="14" height="14" rx="2"/>
+<rect class="on" x="259" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="819" width="14" height="14" rx="2"/>
+<rect class="off" x="131" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="147" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="163" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="179" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="195" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="211" y="835" width="14" height="14" rx="2"/>
+<rect class="on" x="227" y="835" width="14" height="14" rx="2"/>
+<rect class="on" x="243" y="835" width="14" height="14" rx="2"/>
+<rect class="on" x="259" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="835" width="14" height="14" rx="2"/>
+<rect class="off" x="131" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="147" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="163" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="179" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="195" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="211" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="851" width="14" height="14" rx="2"/>
+<rect class="padon" x="275" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="851" width="14" height="14" rx="2"/>
+<rect class="off" x="131" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="147" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="163" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="179" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="195" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="211" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="867" width="14" height="14" rx="2"/>
+<rect class="padon" x="291" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="307" y="867" width="14" height="14" rx="2"/>
+<rect class="off" x="131" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="147" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="163" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="179" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="195" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="211" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="227" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="243" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="259" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="275" y="883" width="14" height="14" rx="2"/>
+<rect class="off" x="291" y="883" width="14" height="14" rx="2"/>
+<rect class="padon" x="307" y="883" width="14" height="14" rx="2"/>
+<text x="226.0" y="916" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="middle">key (attended to)</text>
+<text x="60" y="802.0" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" text-anchor="middle" transform="rotate(-90 60 802.0)">query</text>
+<text x="370" y="720" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">Each slot attends to every slot of its own word,</text>
+<text x="370" y="740" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">in both directions, and to nothing else.</text>
+<text x="370" y="780" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">Words in the same row cannot see each other, so</text>
+<text x="370" y="800" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">packing changes nothing but speed.</text>
+<text x="370" y="840" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">Padding attends only to itself, and its outputs</text>
+<text x="370" y="860" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" text-anchor="start">are ignored.</text>
+<rect class="on" x="370" y="878" width="14" height="14" rx="2"/>
+<text x="392" y="890" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">can attend</text>
+<rect class="off" x="480" y="878" width="14" height="14" rx="2"/>
+<text x="502" y="890" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="start">blocked</text>
+<text x="784" y="930" class="t2" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" text-anchor="end">Guess order illustrative; real rows have 32 slots.</text>
+</svg>

@@ -16,6 +16,8 @@ The model sees a partly revealed word, with `_` for hidden letters, plus the set
 
 ![How one guess is made: the board t r a _ _ _ o r _ e r with wrong guesses i and l goes into the transformer, which gives letter probabilities for each hidden slot; averaged over the slots, n ranks first, so the player guesses n. Probabilities are illustrative.](assets/how-it-works.svg)
 
+## Training
+
 ![How the models are built: Trexquant words (227,300) → simulated games on the GPU → nanochat transformer, 24k steps × 5 seeds → GRPO self-play on win/loss, 2,000 steps → rescale each model and average log-probabilities.](assets/pipeline.svg)
 
 The recipe:
@@ -26,6 +28,10 @@ The recipe:
 4. **nanochat backbone:** rotary positions restarting per word, QK-norm, ReLU², RMSNorm, value embeddings, softcapped output, and the Muon optimizer with a warmup/flat/warmdown schedule. Attention is bidirectional within each word. 24k training steps.
 5. **GRPO fine-tuning.** On-policy RL on win/loss: 8 sampled games per word, group-normalized advantages, a KL penalty to the starting model, temperature 0.3, and an entropy bonus, for 2,000 steps.
 6. **Average several models.** Several independently seeded models are combined. Each model's letter scores are first divided by a temperature fitted on validation words (GRPO leaves the models overconfident), and then their log-probabilities are averaged.
+
+### Training examples and masks
+
+![How training examples are made: 1. a game is simulated on the training word planet with letters guessed in a noisy frequency order, and one turn is sampled (_ _ a _ e t, wrong r i); 2. it is packed into one row with a state of cat (_ a _, wrong e), positions restart per word, each word's wrong guesses are added to its slots, and the loss is taken only at hidden slots; 3. the attention mask lets each slot see only the slots of its own word, in both directions.](assets/training-data.svg)
 
 **Packing** makes training about 2× faster: several words share each 32-slot row, with attention blocked between words and positions restarting per word.
 
