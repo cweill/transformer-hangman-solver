@@ -65,6 +65,7 @@ def train(
     grpo_beta: float = 0.02,  # weight of exact KL(policy || initial policy)
     grpo_temp: float = 1.0,  # policy temperature over the "mean" letter scores
     grpo_eval_reps: int = 4,  # sampled games per validation word
+    ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
     if grpo:
@@ -531,6 +532,46 @@ def train(
         model.eval()
         return out
 
+    class Ensemble(nn.Module):
+        """Averages members' letter probabilities (returned as log-probs, so the
+        softmax in winrate recovers the average) and their set-head logits."""
+
+        def __init__(s, members):
+            super().__init__()
+            s.members = nn.ModuleList(members)
+
+        def forward(s, X, POS, SEG, wrong):
+            outs = [m(X, POS, SEG, wrong) for m in s.members]
+            p = torch.stack([o[0].float().softmax(-1) for o in outs]).mean(0)
+            sl = torch.stack([o[1].float() for o in outs]).mean(0)
+            return p.clamp(min=1e-12).log(), sl
+
+    def ensemble_eval():
+        nonlocal model
+        runs.reload()
+        cache, out = {}, {}
+        for gi, group in enumerate(ensemble.split(";")):
+            paths = [q.strip() for q in group.split(",") if q.strip()]
+            for q in paths:
+                if q not in cache:
+                    m = HangmanNet().to(dev).eval()
+                    m.load_state_dict(torch.load(q, map_location=dev))
+                    cache[q] = m
+            model = Ensemble([cache[q] for q in paths]).eval()
+            tag = "+".join(q.split("/")[2] for q in paths)
+            res = {
+                **{f"oos/win_{k}": v for k, v in winrate(oos_words).items()},
+                **{f"test/win_{k}": v for k, v in winrate(test_words).items()},
+            }
+            print(f"ENSEMBLE {tag} | {res}", flush=True)
+            for k, v in res.items():
+                run.summary[f"g{gi}/{k}"] = v
+            run.summary[f"g{gi}/members"] = tag
+            out[tag] = res
+        url = run.url
+        run.finish()
+        return {"url": url, **out}
+
     def grpo_loop():
         best, best_step, best_mode = -1.0, -1, ""
         ref = HangmanNet().to(dev)
@@ -666,6 +707,8 @@ def train(
     print("W&B:", run.url, "| params:", f"{n_params:,}", flush=True)
 
     os.makedirs(f"/runs/{name}", exist_ok=True)
+    if ensemble:
+        return ensemble_eval()
     if grpo:
         return grpo_loop()
     best, best_step = -1.0, -1
@@ -682,7 +725,7 @@ def train(
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                 vce, vbce = losses(model, *val_batch)
             wr = winrate(val_words)
-            score = max(wr["pos"], wr["set"])
+            score = wr["mean"]  # select on the rule we report and play with
             log = {
                 "val/ce": vce.item(),
                 "val/bce": vbce.item(),
