@@ -1,130 +1,87 @@
 # Transformer Hangman Solver
 
-A neural network-based solution to the classic game of Hangman using a Transformer architecture. This project trains a transformer model to predict missing letters in partially revealed words, achieving competitive performance across various word lengths.
+A transformer-based **Hangman solver** that wins **79.7% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins 78.4%.
 
-## Overview
+It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 
-This project implements a transformer-based approach to solve Hangman by:
-1. Training a transformer model on millions of masked word examples
-2. Using the model to predict the most likely letters for each position
-3. Implementing an intelligent guessing strategy that considers letter probabilities across all masked positions
+## Results
 
-## Architecture
+Win rate with 6 wrong guesses allowed. **Test**: `test_dictionary.txt`, 10,000 words, none of them in the 224,377 training words. **Held-out**: 3,000 more words split from the training dictionary and never trained on. At 10k games the standard error is about ±0.4 points.
 
-The model uses a **Transformer Encoder** architecture with the following specifications:
-- **Model Size**: 25.2M parameters
-- **Embedding Dimension**: 512
-- **Number of Heads**: 8
-- **Number of Layers**: 4
-- **Vocabulary Size**: 29 characters (a-z, underscore, period, hyphen)
-- **Max Sequence Length**: 25 characters
+| Model | Test | Held-out |
+|---|---|---|
+| Original notebook model (`hangman.ipynb`) | 70.09% | 70.40% |
+| GPT backbone, simulated game states, 24k steps | 77.13% | 76.73% |
+| nanochat backbone, 24k steps (one seed) | 78.43% | 78.37% |
+| nanochat backbone, mean of 5 seeds | 78.16% | 78.26% |
+| Average of 5 nanochat seeds | 79.46% | 79.23% |
+| **Average of 5 nanochat seeds + 5 GPT seeds fine-tuned with GRPO** | **79.74%** | **79.77%** |
 
-### Key Components
+### Compared with public results
 
-- **Character Embeddings**: Each character is embedded into a 512-dimensional space
-- **Positional Encoding**: Learned positional embeddings for sequence position
-- **Transformer Encoder**: Multi-head self-attention layers for contextual understanding
-- **Output Layer**: Linear projection to vocabulary size for character prediction
+The best published learned Hangman solvers we found report about 70–74% on words disjoint from training. All of these numbers are self-reported, and the word lists and splits differ, so treat the comparison as approximate:
 
-## Training Process
+| Project | Approach | Reported win rate |
+|---|---|---|
+| [DolbyUUU/hangman-solver-game-dynamics](https://github.com/DolbyUUU/hangman-solver-game-dynamics) | BERT + n-grams + entropy | 74.4% (65.5% in API simulation) |
+| [samarthamp/Neural-Hangman](https://github.com/samarthamp/Neural-Hangman) | Transformer distilled from a Bayes teacher + self-play, 2-model ensemble | 69.6% |
+| [TejasDapse/brand-buzzword-hackathon](https://github.com/TejasDapse/brand-buzzword-hackathon) | CNN + BiLSTM + Transformer | 68.4% |
+| Trexquant server submissions | various | ~60–68% |
 
-### Dataset Generation
-The training dataset is created by:
-1. Loading 224,377 words from the English dictionary
-2. Generating all possible masked combinations for each word (2^n combinations for n unique characters)
-3. Creating 50M training examples and 1.4M validation examples
-4. Converting to integer sequences for model training
+## How it works
 
-### Training Details
-- **Training Examples**: 50,000,000
-- **Validation Examples**: 1,406,556
-- **Batch Size**: 4,096
-- **Learning Rate**: 6e-4 with cosine annealing scheduler
-- **Optimizer**: AdamW with weight decay 0.1
-- **Loss Function**: Cross-Entropy Loss
-- **Training Time**: ~26 minutes on H100 GPU (1 epoch)
-- **Training Steps**: 12,208 total steps
+The model sees a partly revealed word, with `_` for hidden letters, plus the set of letters already guessed wrong. It predicts a probability for every letter at every hidden slot. The player guesses the unguessed letter with the highest probability averaged over the hidden slots.
 
-## Performance Metrics
+What moved the win rate (test file), in the order it was tried. Changes 1–3 went in together and took the test win rate from 70.1% to 75.4%:
 
-### Overall Performance
-- **Training Loss**: 0.2624 (final epoch)
-- **Validation Loss**: 0.6247 (final epoch)
-- **Validation Accuracy**: 67.98% (final epoch)
-- **In-Sample Win Rate**: **76.07%**
-- **Out-of-Sample Win Rate**: **70.40%**
+1. **Train on game states, not random masks.** Each step simulates games on the GPU: words are drawn uniformly, letters are guessed in a noisy frequency order, and a random turn of each game becomes a training example. Previously every combination of hidden letters was weighted equally.
+2. **Wrong guesses as an input.** A 27-dim multi-hot of missed letters is projected and added to every position.
+3. **Loss only on hidden letters,** plus a second head that predicts which unguessed letters are in the word.
+4. **Train longer (12k → 24k steps, +1.7).** Going to 48k steps or 3.4× the parameters did not help further.
+5. **nanochat backbone (+1.25 per model, mean of 5 seeds each):** rotary positions restarting per word, QK-norm, ReLU², RMSNorm, value embeddings, softcapped output, and the Muon optimizer with a warmup/flat/warmdown schedule. Attention is bidirectional within each word.
+6. **Average several models (about +1.3 for 5 seeds).** Averaging the letter probabilities of 5–10 independently seeded models; mixing the two backbones helps most.
+7. **GRPO fine-tuning (+0.5 when averaged, within noise per model).** On-policy RL on win/loss: 8 sampled games per word, group-normalized advantages, a KL penalty to the starting model, temperature 0.3, and an entropy bonus, for 2,000 steps. Longer GRPO slowly hurts.
 
-### Key Observations
-- **Strong generalization**: 76.07% in-sample vs 70.40% out-of-sample performance
-- **Consistent performance**: Model maintains high win rates across different word sets
-- **Improved training**: Lower training loss and higher win rates indicate better model convergence
-- **Training efficiency**: Model trained in ~26 minutes on H100 GPU (1 epoch)
+**Packing** makes training about 2× faster: several words share each 32-slot row, with attention blocked between words and positions restarting per word.
 
-## How It Works
+Tried and not kept: self-play training states (worse), whole-game sequences with block-causal attention (73.6%), a 12-layer × 768 model (no gain), sampling letters at play time instead of greedy (2.7 points worse even after GRPO), and playing safe near a loss (no gain).
 
-### Inference Process
-1. **Input**: Partially revealed word with underscores for missing letters
-2. **Model Prediction**: Transformer outputs probability distributions for each position
-3. **Ensemble Strategy**: Averages probabilities across all masked positions
-4. **Letter Selection**: Chooses the most likely unguessed letter
-5. **Iteration**: Continues until word is solved or max guesses (6) reached
+## Reproduce
 
-### Example Game
+Training and evaluation run on Modal. You need a Modal account and a Modal secret holding `WANDB_API_KEY`; set `WANDB_SECRET` to its name if it isn't `cweill-wandb`. Checkpoints go to the Modal volume `hangman-runs`.
+
+```bash
+# GPT backbone, 24k steps (~12 min on one H100)
+uvx modal run --detach modal_train.py --name gamestate_v1_24k --steps 24000 --eval-every 2000
+
+# nanochat backbone, 24k steps (~14 min); repeat with --seed 1..4
+uvx modal run --detach modal_train.py --name nanochat_v1_24k --backbone nanochat --steps 24000 --eval-every 2000
+
+# GRPO fine-tuning from a checkpoint (~15 min)
+uvx modal run --detach modal_train.py --name grpo_s0 --grpo --grpo-temp 0.3 --grpo-ent 0.01 \
+  --init-from /runs/gamestate_v1_24k/best.pt --max-lr 1e-5 --warmup 20 --steps 2000 --eval-every 100
+
+# Evaluate an average of checkpoints (comma-separated; ';' separates groups)
+uvx modal run modal_train.py --name eval_avg \
+  --ensemble /runs/nanochat_v1_24k/best.pt,/runs/gamestate_v1_24k/best.pt
 ```
-Word: "reperplex"
-Masked: "_________"
-Guesses: ['e', 'r', 'd', 'v', 'a', 't', 'l', 'p', 'x']
-Result: SOLVED in 9 guesses
-```
+
+Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights & Biases.
 
 ## Files
 
-- `hangman.ipynb`: Main training and evaluation notebook
-- `hangman.py`: Game implementation and baseline solver
-- `model.pth`: Trained transformer model (25.2M parameters)
-- `training_dictionary.txt`: 224,377 English words for training
-- `test_dictionary.txt`: Test words for evaluation
-- `generate_dictionaries.py`: Script to generate training data
-- `test.py`: Utility functions for testing
-- `train_dataset.pkl`: Pre-processed training dataset (2.0GB)
-- `val_dataset.pkl`: Pre-processed validation dataset (148MB)
-- `pyproject.toml`: Project configuration and dependencies
-- `uv.lock`: Lock file for reproducible dependency management
+- `modal_train.py`: training (GPT or nanochat backbone), GRPO fine-tuning, and evaluation on Modal
+- `hangman.ipynb`: the original notebook model (70.40% held-out)
+- `hangman.py`: game implementation and baseline solver
+- `model.pth`: the original notebook model's weights (25.2M parameters)
+- `training_dictionary.txt`: 224,377 training words
+- `test_dictionary.txt`: 10,000 test words, disjoint from training
+- `generate_dictionaries.py`: builds the dictionaries
 
-## Requirements
+## Citation
 
-- **Python**: >=3.12
-- **PyTorch**: >=2.7.1
-- **NumPy**: <2
-- **Matplotlib**: >=3.10.3
-- **tqdm**: >=4.67.1
-- **pandas**: >=2.3.0
-- **Jupyter**: >=1.1.1
+If you use this work, please cite it via [`CITATION.cff`](CITATION.cff).
 
-## Setup and Usage
+## License
 
-### Installation
-This project uses `uv` for dependency management. To set up:
-
-1. **Install uv** (if not already installed):
-   ```bash
-   curl -LsSf https://astral.sh/uv/install.sh | sh
-   ```
-
-2. **Install dependencies**:
-   ```bash
-   uv sync
-   ```
-
-3. **Activate the virtual environment**:
-   ```bash
-   source .venv/bin/activate
-   ```
-
-### Usage
-
-1. **Training**: Run the `hangman.ipynb` notebook to train the model
-2. **Inference**: Use the trained model for interactive hangman solving
-3. **Evaluation**: Test performance on custom word lists
-
-The model demonstrates that transformer architectures can effectively learn character-level patterns in English words and apply this knowledge to solve word-guessing games with competitive performance.
+[MIT](LICENSE)

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Transformer Hangman Solver"
+abstract: >-
+  A transformer-based Hangman solver trained on simulated game states, with a
+  bidirectional nanochat backbone, GRPO fine-tuning and model averaging. Wins
+  79.7% of games on 10,000 words disjoint from the 250k-word Trexquant training
+  dictionary, with 6 wrong guesses allowed.
+authors:
+  - family-names: Weill
+    given-names: Charles
+repository-code: "https://github.com/cweill/transformer-hangman-solver"
+license: MIT
+version: 1.0.0
+date-released: "2026-12-11"
+keywords:
+  - hangman
+  - hangman-solver
+  - transformer
+  - reinforcement-learning
+  - grpo
+  - nanochat
+  - trexquant

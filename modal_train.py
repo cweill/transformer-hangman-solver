@@ -18,12 +18,16 @@ the Muon/AdamW optimizer with nanochat's batch-scaled LRs and warmup/flat/warmdo
 schedule. GRPO fine-tuning uses plain AdamW (--max-lr) for either backbone.
 Checkpoints are loaded with whichever backbone their keys belong to.
 
-Run:  MODAL_PROFILE=videh uvx modal run --detach modal_train.py [--steps N --name NAME]
+Run:  uvx modal run --detach modal_train.py [--steps N --name NAME]
+W&B logging reads a Modal secret holding WANDB_API_KEY, named by the WANDB_SECRET
+environment variable (default "cweill-wandb").
 """
+
+import os
 
 import modal
 
-REPO = "/Users/cweill/github/cweill/transformer-hangman-solver/"
+REPO = os.path.dirname(os.path.abspath(__file__)) + "/"
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("torch==2.7.1", "wandb", "numpy<2", "numba")
@@ -39,7 +43,7 @@ H100_BF16_PEAK_FLOPS = 989.5e12  # dense
 @app.function(
     gpu="H100",
     timeout=4 * 3600,
-    secrets=[modal.Secret.from_name("cweill-wandb")],
+    secrets=[modal.Secret.from_name(os.environ.get("WANDB_SECRET", "cweill-wandb"))],
     volumes={"/runs": runs},
 )
 def train(
@@ -77,6 +81,7 @@ def train(
     grpo_pack_rollout: bool = False,  # pack + compile rollouts (~15% faster per step,
     # but ~6 min of compiling up front: only worth it on long runs)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
+    eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --ensemble
     backbone: str = "gpt",  # "gpt" (the original) or "nanochat"
     # nanochat-only (supervised training); defaults are nanochat's, LRs before scaling
     lr_scale: float = -1.0,  # batch LR factor; -1 = nanochat rule sqrt(tokens/2^19)
@@ -806,12 +811,29 @@ def train(
                         logits, set_logits = model(X, POS, SEG, wrong)
                     p = logits.float().softmax(-1)[..., 2:]  # (n,L,NL) letter probs
                     hid = (X == 1).unsqueeze(-1).float()
+                    mean = (p * hid).sum(1) / hid.sum(1).clamp(min=1)
                     if rule == "mean":
-                        score = (p * hid).sum(1) / hid.sum(1).clamp(min=1)
+                        score = mean
                     elif rule == "pos":  # P(letter appears in >=1 hidden slot)
                         score = 1 - torch.exp(
                             (torch.log1p(-p.clamp(max=1 - 1e-6)) * hid).sum(1)
                         )
+                    elif rule.startswith("safe"):
+                        # play safe near a loss: the mean rule, except that once
+                        # misses >= k, pick the letter most likely to be in the word
+                        # (least likely to miss). "safeK" estimates that from the
+                        # slots (P(appears in >=1 hidden slot)), "safesetK" from the
+                        # set head.
+                        if rule.startswith("safeset"):
+                            k = int(rule[7:])
+                            hitp = set_logits.float()
+                        else:
+                            k = int(rule[4:])
+                            hitp = 1 - torch.exp(
+                                (torch.log1p(-p.clamp(max=1 - 1e-6)) * hid).sum(1)
+                            )
+                        risky = (misses >= k)[:, None]
+                        score = torch.where(risky, hitp, mean)
                     else:
                         score = set_logits.float()
                     score = score.masked_fill(guessed, -float("inf"))
@@ -1008,9 +1030,10 @@ def train(
                     cache[q] = m
             model = Ensemble([cache[q] for q in paths]).eval()
             tag = "+".join(q.split("/")[2] for q in paths)
+            rules = tuple(eval_rules.split(","))
             res = {
-                **{f"oos/win_{k}": v for k, v in winrate(oos_words).items()},
-                **{f"test/win_{k}": v for k, v in winrate(test_words).items()},
+                **{f"oos/win_{k}": v for k, v in winrate(oos_words, rules).items()},
+                **{f"test/win_{k}": v for k, v in winrate(test_words, rules).items()},
             }
             print(f"ENSEMBLE {tag} | {res}", flush=True)
             for k, v in res.items():
@@ -1333,8 +1356,12 @@ def main(
     seed: int = 0,
     lr_scale: float = -1.0,
     wd_horizon: int = 0,
+    ensemble: str = "",
+    eval_rules: str = "mean,pos,set",
 ):
     r = train.remote(
+        ensemble=ensemble,
+        eval_rules=eval_rules,
         grpo=grpo,
         grpo_beta=grpo_beta,
         grpo_temp=grpo_temp,
