@@ -65,11 +65,15 @@ def train(
     grpo_beta: float = 0.02,  # weight of exact KL(policy || initial policy)
     grpo_temp: float = 1.0,  # policy temperature over the "mean" letter scores
     grpo_eval_reps: int = 4,  # sampled games per validation word
+    grpo_ent: float = 0.0,  # entropy bonus weight (stops reward rising by sharpening)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
 ):
     cfg = dict(locals())  # hyperparameters only; must precede imports
     if grpo:
         batch_size = grpo_states  # the packing grid is sized for one update's states
+        # states are drawn in proportion to game length, which favours longer words
+        # than the uniform mean the grid is sized for: give the grid more spare rows
+        pack_slack = max(pack_slack, 0.12)
     import math, os, random, time
     import numba
     import numpy as np
@@ -653,7 +657,7 @@ def train(
             lr_ = ref_logp.masked_fill(guessed, 0.0)
             kl = ((pexp * (lq - lr_)).sum(1) * k).sum() / k.sum()
             ent = -((pexp * lq).sum(1) * k).sum() / k.sum()
-            loss = pg + grpo_beta * kl
+            loss = pg + grpo_beta * kl - grpo_ent * ent
             opt.zero_grad(set_to_none=True)
             if not torch.isfinite(loss):
                 print(f"step {step}: non-finite loss, update skipped", flush=True)
@@ -670,6 +674,7 @@ def train(
                         "grpo/pg_loss": pg.item(),
                         "grpo/kl": kl.item(),
                         "grpo/entropy": ent.item(),
+                        "grpo/dropped_states_frac": 1 - k.mean().item(),
                         "train/lr": lr,
                         "train/grad_norm": norm.item(),
                         "perf/s_per_step": (now - t_last) / 10,
@@ -871,12 +876,14 @@ def main(
     grpo_beta: float = 0.02,
     grpo_temp: float = 1.0,
     grpo_eval_reps: int = 4,
+    grpo_ent: float = 0.0,
 ):
     r = train.remote(
         grpo=grpo,
         grpo_beta=grpo_beta,
         grpo_temp=grpo_temp,
         grpo_eval_reps=grpo_eval_reps,
+        grpo_ent=grpo_ent,
         name=name,
         steps=steps,
         eval_every=eval_every,
