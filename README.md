@@ -1,6 +1,6 @@
 # Hangman Solver
 
-**Hangman Solver** is a transformer-based Hangman solver that wins **79.7% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins 78.4%.
+**Hangman Solver** is a transformer-based Hangman solver that wins **79.9% of games on 10,000 unseen words** with the standard 6 wrong guesses allowed. It is trained on the 250k-word dictionary from the **Trexquant Hangman challenge** and tested on words disjoint from training. A single model wins up to 78.7%.
 
 It combines simulated game states as training data, a bidirectional [nanochat](https://github.com/karpathy/nanochat) transformer, GRPO reinforcement-learning fine-tuning, and model averaging. Everything trains on [Modal](https://modal.com) H100s in about 15 minutes per model.
 
@@ -14,19 +14,10 @@ Win rate with 6 wrong guesses allowed. **Test**: `test_dictionary.txt`, 10,000 w
 | GPT backbone, simulated game states, 24k steps | 77.13% | 76.73% |
 | nanochat backbone, 24k steps (one seed) | 78.43% | 78.37% |
 | nanochat backbone, mean of 5 seeds | 78.16% | 78.26% |
+| nanochat backbone + GRPO, mean of 5 seeds | 78.46% | 78.72% |
 | Average of 5 nanochat seeds | 79.46% | 79.23% |
-| **Average of 5 nanochat seeds + 5 GPT seeds fine-tuned with GRPO** | **79.74%** | **79.77%** |
-
-### Compared with public results
-
-The best published learned Hangman solvers we found report about 70–74% on words disjoint from training. All of these numbers are self-reported, and the word lists and splits differ, so treat the comparison as approximate:
-
-| Project | Approach | Reported win rate |
-|---|---|---|
-| [DolbyUUU/hangman-solver-game-dynamics](https://github.com/DolbyUUU/hangman-solver-game-dynamics) | BERT + n-grams + entropy | 74.4% (65.5% in API simulation) |
-| [samarthamp/Neural-Hangman](https://github.com/samarthamp/Neural-Hangman) | Transformer distilled from a Bayes teacher + self-play, 2-model ensemble | 69.6% |
-| [TejasDapse/brand-buzzword-hackathon](https://github.com/TejasDapse/brand-buzzword-hackathon) | CNN + BiLSTM + Transformer | 68.4% |
-| Trexquant server submissions | various | ~60–68% |
+| Average of 5 nanochat seeds + 5 GPT seeds, all fine-tuned with GRPO | 79.82% | 80.17% |
+| **Average of 5 nanochat seeds fine-tuned with GRPO** | **79.93%** | **79.93%** |
 
 ## How it works
 
@@ -40,7 +31,7 @@ What moved the win rate (test file), in the order it was tried. Changes 1–3 we
 4. **Train longer (12k → 24k steps, +1.7).** Going to 48k steps or 3.4× the parameters did not help further.
 5. **nanochat backbone (+1.25 per model, mean of 5 seeds each):** rotary positions restarting per word, QK-norm, ReLU², RMSNorm, value embeddings, softcapped output, and the Muon optimizer with a warmup/flat/warmdown schedule. Attention is bidirectional within each word.
 6. **Average several models (about +1.3 for 5 seeds).** Averaging the letter probabilities of 5–10 independently seeded models; mixing the two backbones helps most.
-7. **GRPO fine-tuning (+0.5 when averaged, within noise per model).** On-policy RL on win/loss: 8 sampled games per word, group-normalized advantages, a KL penalty to the starting model, temperature 0.3, and an entropy bonus, for 2,000 steps. Longer GRPO slowly hurts.
+7. **GRPO fine-tuning (+0.3 per nanochat model, all 5 seeds improved; +0.5 when averaged).** On-policy RL on win/loss: 8 sampled games per word, group-normalized advantages, a KL penalty to the starting model, temperature 0.3, and an entropy bonus, for 2,000 steps. Longer GRPO slowly hurts.
 
 **Packing** makes training about 2× faster: several words share each 32-slot row, with attention blocked between words and positions restarting per word.
 
@@ -60,6 +51,7 @@ uvx modal run --detach modal_train.py --name nanochat_v1_24k --backbone nanochat
 # GRPO fine-tuning from a checkpoint (~15 min)
 uvx modal run --detach modal_train.py --name grpo_s0 --grpo --grpo-temp 0.3 --grpo-ent 0.01 \
   --init-from /runs/gamestate_v1_24k/best.pt --max-lr 1e-5 --warmup 20 --steps 2000 --eval-every 100
+# (add --backbone nanochat when starting from a nanochat checkpoint)
 
 # Evaluate an average of checkpoints (comma-separated; ';' separates groups)
 uvx modal run modal_train.py --name eval_avg \
@@ -77,6 +69,7 @@ Every run logs train/validation metrics, win rates, tokens/s and MFU to Weights 
 - `training_dictionary.txt`: 224,377 training words
 - `test_dictionary.txt`: 10,000 test words, disjoint from training
 - `generate_dictionaries.py`: builds the dictionaries
+- `assets/`: social preview image and the script that draws it
 
 ## Citation
 
