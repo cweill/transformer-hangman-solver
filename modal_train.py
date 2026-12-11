@@ -40,7 +40,8 @@ image = (
     .add_local_file(REPO + "test_dictionary.txt", "/data/test_dictionary.txt")
     .add_local_dir(REPO + "data_trexquant", "/data/trexquant")
 )
-app = modal.App("hangman-train", image=image)
+# MODAL_APP_NAME lets benchmarks run under another app name than the deployed one
+app = modal.App(os.environ.get("MODAL_APP_NAME", "hangman-train"), image=image)
 runs = modal.Volume.from_name("hangman-runs", create_if_missing=True)
 
 H100_BF16_PEAK_FLOPS = 989.5e12  # dense
@@ -86,6 +87,10 @@ def train(
     grpo_const_lr: bool = False,  # hold max_lr after warmup instead of cosine decay
     grpo_pack_rollout: bool = False,  # pack + compile rollouts (~15% faster per step,
     # but ~6 min of compiling up front: only worth it on long runs)
+    grpo_cudagraph: bool = False,  # replay CUDA graphs of the rollout forward pass
+    # (games padded to a few fixed batch/width buckets, one graph each)
+    grpo_bench: int = 0,  # benchmark only: eager vs CUDA-graph rollouts, then this
+    # many GRPO steps each way (no evals, no W&B); see grpo_benchmark()
     dataset: str = "nltk",  # nltk (original split) or trexquant (see data_trexquant/)
     ensemble: str = "",  # eval only: ';'-separated groups of ','-separated checkpoints
     eval_rules: str = "mean,pos,set",  # letter-choice rules scored by --ensemble
@@ -958,12 +963,92 @@ def train(
                 return Rb, row, off
         raise RuntimeError(f"{len(lens_np)} words do not fit {ROLL_BUCKETS[-1]} rows")
 
+    # CUDA-graph rollouts: the rollout is a sequential loop of small forward passes
+    # over a shrinking set of games, so it pays a kernel launch (and a few host syncs
+    # in make_inputs) per op. Instead each turn's games are padded to a fixed
+    # (games, width) bucket, one word per row as in the eager path, copied into that
+    # bucket's static buffers, and a CUDA graph of state_tensors -> model ->
+    # policy_logp is replayed. Graphs are captured lazily, one per bucket used, and
+    # share one memory pool (they are replayed one at a time on one stream). The
+    # weights are read in place, so optimizer updates are seen by later replays.
+    GRAPH_B = [32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 3072]
+    GRAPH_B += [3584, 4096, 5120, 6144, 7168, 8192]
+    GRAPH_P = [8, 10, 12, 14, 16, 18, 20, 22, 24, T]
+
+    class GraphedPolicy:
+        def __init__(s):
+            s.graphs, s.pool, s.capture_s = {}, None, 0.0
+
+        def _logp(s, w, pres, guessed, temp):
+            Bb, Pb = w.shape
+            x, wrong, guessed, _, _ = state_tensors(w, pres, guessed)
+            valid = x != 0
+            POS = torch.arange(Pb, device=dev)[None].expand(Bb, Pb) * valid
+            SEG = torch.where(valid, torch.arange(Bb, device=dev)[:, None], -1)
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                logits, _ = model(x, POS, SEG, wrong)
+            return policy_logp(logits, x, SEG, guessed, Bb, temp)
+
+        def _capture(s, Bb, Pb, temp):
+            t0 = time.time()
+            st = dict(
+                w=torch.zeros(Bb, Pb, dtype=torch.long, device=dev),
+                pres=torch.zeros(Bb, NL, dtype=torch.bool, device=dev),
+                guessed=torch.zeros(Bb, NL, dtype=torch.bool, device=dev),
+            )
+            st["w"][:, 0] = 2  # a dummy one-letter word per row for the warmup
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):  # warm up (cuBLAS/SDPA workspaces)
+                for _ in range(2):
+                    s._logp(st["w"], st["pres"], st["guessed"], temp)
+            torch.cuda.current_stream().wait_stream(side)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=s.pool):
+                st["out"] = s._logp(st["w"], st["pres"], st["guessed"], temp)
+            if s.pool is None:
+                s.pool = g.pool()
+            st["graph"] = g
+            torch.cuda.synchronize()
+            s.capture_s += time.time() - t0
+            return st
+
+        def __call__(s, w, pres, guessed, a, n, maxlen, temp):
+            """logp (n,NL) for games a (n of them, longest word maxlen); valid only
+            until the next call (the graphs share their memory)."""
+            Bb = next((b for b in GRAPH_B if b >= n), None)
+            if Bb is None:
+                return None  # too many games for any bucket: caller runs eagerly
+            Pb = next(p for p in GRAPH_P if p >= maxlen)
+            key = (Bb, Pb, temp)
+            if key not in s.graphs:
+                s.graphs[key] = s._capture(Bb, Pb, temp)
+            st = s.graphs[key]
+            torch.index_select(w[:, :Pb], 0, a, out=st["w"][:n])
+            torch.index_select(pres, 0, a, out=st["pres"][:n])
+            torch.index_select(guessed, 0, a, out=st["guessed"][:n])
+            if n < Bb:  # padding rows: empty words (SEG = -1 everywhere)
+                st["w"][n:].zero_()
+                st["pres"][n:].zero_()
+                st["guessed"][n:].zero_()
+            st["graph"].replay()
+            return st["out"][:n]
+
+    graphed = GraphedPolicy() if (grpo_cudagraph or grpo_bench) else None
+
     @torch.no_grad()
-    def play_sample(idx, temp, xs=None, ps=None, gen=None):
+    def play_sample(
+        idx, temp, xs=None, ps=None, gen=None, use_graph=None, u=None, record=False
+    ):
         """Play games on word indices idx (into xs/ps, default the training words),
-        sampling letters from pi."""
+        sampling letters from pi. use_graph: replay CUDA graphs of the forward pass
+        (default --grpo-cudagraph). Benchmark/testing only: u (NL,n,NL) uniforms
+        pick letters by Gumbel-max instead of torch.multinomial (u = None and
+        temp = 0 is not supported; pass u to compare two implementations exactly);
+        record also returns each turn's log-prob of the chosen letter (n,NL)."""
         xs = tr_x if xs is None else xs
         ps = tr_pres if ps is None else ps
+        use_graph = grpo_cudagraph if use_graph is None else use_graph
         w, pres = xs[idx], ps[idx]
         n = len(idx)
         guessed = torch.zeros_like(pres)
@@ -972,8 +1057,9 @@ def train(
         misses = torch.zeros(n, dtype=torch.long, device=dev)
         done = torch.zeros(n, dtype=torch.bool, device=dev)
         won = torch.zeros(n, dtype=torch.bool, device=dev)
-        pack_roll = pack and grpo_pack_rollout
-        if pack_roll:
+        lp_rec = torch.zeros(n, NL, device=dev) if record else None
+        pack_roll = pack and grpo_pack_rollout and not use_graph
+        if pack_roll or use_graph:
             L_np = (w != 0).sum(1).cpu().numpy().astype(np.int64)
         for turn in range(NL):
             # run the model only on games still in play (most end well before NL)
@@ -981,19 +1067,30 @@ def train(
             if len(a) == 0:
                 break
             wa, pa, ga = w[a], pres[a], guessed[a]
-            if pack_roll:
-                Rb, row, off = roll_layout(L_np[a.cpu().numpy()])
-                row = torch.from_numpy(row).to(dev, non_blocking=True)
-                off = torch.from_numpy(off).to(dev, non_blocking=True)
-                X, POS, SEG, wrong, *_ = make_inputs(wa, pa, ga, row, off, Rb, P)
-                net = cmodel
-            else:
-                X, POS, SEG, wrong, *_ = make_inputs(wa, pa, ga)
-                net = model
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits, _ = net(X, POS, SEG, wrong)
-            logp = policy_logp(logits, X, SEG, ga, len(a), temp)
-            g = torch.multinomial(logp.exp(), 1, generator=gen).squeeze(1)
+            logp = None
+            if use_graph:
+                logp = graphed(
+                    w, pres, guessed, a, len(a), L_np[a.cpu().numpy()].max(), temp
+                )
+            if logp is None:
+                if pack_roll:
+                    Rb, row, off = roll_layout(L_np[a.cpu().numpy()])
+                    row = torch.from_numpy(row).to(dev, non_blocking=True)
+                    off = torch.from_numpy(off).to(dev, non_blocking=True)
+                    X, POS, SEG, wrong, *_ = make_inputs(wa, pa, ga, row, off, Rb, P)
+                    net = cmodel
+                else:
+                    X, POS, SEG, wrong, *_ = make_inputs(wa, pa, ga)
+                    net = model
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    logits, _ = net(X, POS, SEG, wrong)
+                logp = policy_logp(logits, X, SEG, ga, len(a), temp)
+            if u is None:
+                g = torch.multinomial(logp.exp(), 1, generator=gen).squeeze(1)
+            else:  # Gumbel-max with given uniforms: same letters for the same logp
+                g = (logp - torch.log(-torch.log(u[turn][a]))).argmax(1)
+            if record:
+                lp_rec[a, turn] = logp.gather(1, g[:, None]).squeeze(1)
             rank[a, g] = turn
             nt[a] += 1
             ga[torch.arange(len(a), device=dev), g] = True
@@ -1002,6 +1099,8 @@ def train(
             solved = (pa & ~ga).sum(1) == 0
             won[a] = solved & (misses[a] < 6)
             done[a] = solved | (misses[a] >= 6)
+        if record:
+            return rank, nt, won, lp_rec
         return rank, nt, won
 
     @torch.no_grad()
@@ -1110,14 +1209,22 @@ def train(
         run.finish()
         return {"url": url, **out}
 
-    def grpo_loop():
+    def grpo_loop(bench_steps=0, use_graph=None):
+        """bench_steps > 0 (benchmark only): run that many steps with no evals,
+        checkpoints or W&B, and return per-step timings."""
         best, best_step, best_mode = -1.0, -1, ""
         ref = build_net(model.state_dict())
         ref.eval().requires_grad_(False)
         model.eval()  # no dropout: the sampling and the updated policy must match
         t_last, t_roll = time.time(), 0.0
-        for step in range(steps + 1):
-            if step % eval_every == 0 or step == steps:
+        bt = dict(rollout_s=[], step_s=[])
+        for step in range((bench_steps or steps) + 1):
+            if bench_steps and step == bench_steps:
+                return bt
+            if bench_steps:
+                torch.cuda.synchronize()
+                t_step = time.time()
+            elif step % eval_every == 0 or step == steps:
                 wr = winrate(val_words)
                 wr["sample"] = sampled_winrate(val_words, grpo_temp, grpo_eval_reps)
                 model.eval()
@@ -1139,9 +1246,13 @@ def train(
             words_np = np_rng.integers(len(train_words), size=grpo_words)
             games_np = np.repeat(words_np, grpo_group)
             t0 = time.time()
-            rank, nt, won = play_sample(torch.from_numpy(games_np).to(dev), grpo_temp)
+            rank, nt, won = play_sample(
+                torch.from_numpy(games_np).to(dev), grpo_temp, use_graph=use_graph
+            )
             torch.cuda.synchronize()
             t_roll += time.time() - t0
+            if bench_steps:
+                bt["rollout_s"].append(time.time() - t0)
             t0 = time.time()
             r = won.float().view(grpo_words, grpo_group)
             std = r.std(1, keepdim=True)
@@ -1205,6 +1316,10 @@ def train(
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if bench_steps:
+                torch.cuda.synchronize()
+                bt["step_s"].append(time.time() - t_step)
+                continue
 
             if (step + 1) % 10 == 0:
                 torch.cuda.synchronize()
@@ -1238,6 +1353,148 @@ def train(
         run.finish()
         return {"url": url, **final}
 
+    def grpo_benchmark():
+        """Eager vs CUDA-graph rollouts on the same word batches: steady-state time
+        per rollout, capture time, peak memory, a same-uniforms correctness check,
+        then grpo_bench GRPO steps each way from the same start."""
+        model.eval()
+        init_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        brng = np.random.default_rng(seed + 1)
+        batches = [
+            torch.from_numpy(
+                np.repeat(brng.integers(len(train_words), size=grpo_words), grpo_group)
+            ).to(dev)
+            for _ in range(12)
+        ]
+        res = {"games_per_rollout": grpo_words * grpo_group}
+
+        def timed(use_graph, reps=2):
+            ts = []
+            for _ in range(reps):
+                for b in batches:
+                    torch.cuda.synchronize()
+                    t0 = time.time()
+                    play_sample(b, grpo_temp, use_graph=use_graph)
+                    torch.cuda.synchronize()
+                    ts.append(time.time() - t0)
+            return ts
+
+        for mode, ug in (("eager", False), ("graph", True)):
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            m0 = torch.cuda.memory_allocated()
+            t0 = time.time()
+            play_sample(batches[0], grpo_temp, use_graph=ug)  # first call: captures
+            torch.cuda.synchronize()
+            res[f"{mode}/first_rollout_s"] = time.time() - t0
+            for b in batches:  # warm pass: every bucket these batches need
+                play_sample(b, grpo_temp, use_graph=ug)
+            cap0 = graphed.capture_s
+            ts = timed(ug)
+            res[f"{mode}/rollout_s_mean"] = float(np.mean(ts))
+            res[f"{mode}/rollout_s_median"] = float(np.median(ts))
+            res[f"{mode}/rollout_s_min"] = float(np.min(ts))
+            res[f"{mode}/peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+            res[f"{mode}/peak_mem_above_start_gb"] = (
+                torch.cuda.max_memory_allocated() - m0
+            ) / 2**30
+            res[f"{mode}/reserved_gb"] = torch.cuda.memory_reserved() / 2**30
+            if ug:
+                res["graph/capture_s_total"] = graphed.capture_s
+                res["graph/capture_s_during_timing"] = graphed.capture_s - cap0
+                res["graph/n_graphs"] = len(graphed.graphs)
+                res["graph/buckets"] = sorted(k[:2] for k in graphed.graphs)
+            print(
+                mode, {k: v for k, v in res.items() if k.startswith(mode)}, flush=True
+            )
+
+        # correctness: the same uniforms through both paths (Gumbel-max), then
+        # greedy (all u equal: argmax of logp)
+        for k, kind in enumerate(["sample", "sample", "sample", "greedy"]):
+            b = batches[k]
+            ugen = torch.Generator(device=dev).manual_seed(100 + k)
+            u = torch.rand(NL, len(b), NL, device=dev, generator=ugen)
+            u = u.clamp(1e-6, 1 - 1e-6) if kind == "sample" else torch.full_like(u, 0.5)
+            re_, ne, we, le = play_sample(
+                b, grpo_temp, use_graph=False, u=u, record=True
+            )
+            rg, ng, wg, lg = play_sample(b, grpo_temp, use_graph=True, u=u, record=True)
+            same = (re_ == rg).all(1)  # identical guess sequence
+            turn = torch.arange(NL, device=dev)[None]
+            on = same[:, None] & (turn < ne[:, None])
+            d = (le - lg).abs()[on]
+            # first turn where a game diverged (if any): compare up to there
+            first = torch.where(re_ != rg, torch.minimum(re_, rg), NL).min(1).values
+            on2 = turn < torch.minimum(ne, first)[:, None]
+            d2 = (le - lg).abs()[on2]
+            r = {
+                "games_same_guesses": same.float().mean().item(),
+                "won_equal": (we == wg).float().mean().item(),
+                "win_eager": we.float().mean().item(),
+                "win_graph": wg.float().mean().item(),
+                "turns_eager": ne.float().mean().item(),
+                "turns_graph": ng.float().mean().item(),
+                "max_abs_dlogp_same_games": d.max().item() if d.numel() else 0.0,
+                "max_abs_dlogp_before_divergence": d2.max().item(),
+                "mean_abs_dlogp": d2.mean().item(),
+            }
+            res[f"check{k}_{kind}"] = r
+            print(f"check {k} {kind}", r, flush=True)
+
+        # where the rollout's time goes: GPU kernel time vs wall time, top kernels
+        from torch.profiler import ProfilerActivity, profile
+
+        for mode, ug in (("eager", False), ("graph", True)):
+            torch.cuda.synchronize()
+            with profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+            ) as pr:
+                t0 = time.time()
+                play_sample(batches[1], grpo_temp, use_graph=ug)
+                torch.cuda.synchronize()
+                wall = time.time() - t0
+            ev = [e for e in pr.events() if str(e.device_type).endswith("CUDA")]
+            gpu = sum(e.time_range.elapsed_us() for e in ev) / 1e6  # us -> s
+            res[f"{mode}/prof_wall_s"] = wall
+            res[f"{mode}/prof_kernel_s"] = gpu
+            res[f"{mode}/prof_kernels"] = len(ev)
+            print(
+                f"PROFILE {mode}: wall {wall:.3f}s, kernel time {gpu:.3f}s, "
+                f"{len(ev)} kernels",
+                flush=True,
+            )
+            print(
+                pr.key_averages().table(sort_by="cuda_time_total", row_limit=25),
+                flush=True,
+            )
+
+        # full GRPO steps, both ways from the same weights, words and seed
+        rng_state = np_rng.bit_generator.state
+        for mode, ug in (("eager", False), ("graph", True)):
+            model.load_state_dict(init_sd)
+            opt.state.clear()
+            np_rng.bit_generator.state = rng_state
+            torch.manual_seed(seed)
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            bt = grpo_loop(bench_steps=grpo_bench, use_graph=ug)
+            sk = min(5, len(bt["step_s"]) // 2)  # skip warmup steps
+            st, ro = np.array(bt["step_s"][sk:]), np.array(bt["rollout_s"][sk:])
+            res[f"{mode}/grpo_steps"] = len(bt["step_s"])
+            res[f"{mode}/grpo_step_s_mean"] = float(st.mean())
+            res[f"{mode}/grpo_step_s_median"] = float(np.median(st))
+            res[f"{mode}/grpo_rollout_s_mean"] = float(ro.mean())
+            res[f"{mode}/grpo_rollout_frac"] = float(ro.sum() / st.sum())
+            res[f"{mode}/grpo_peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+            print(
+                mode, "grpo", {k: v for k, v in res.items() if "grpo_" in k}, flush=True
+            )
+        if graphed is not None:
+            res["graph/n_graphs_final"] = len(graphed.graphs)
+            res["graph/capture_s_final"] = graphed.capture_s
+        print("BENCH", res, flush=True)
+        return res
+
     # fixed validation batch of simulated states
     va_x, va_pres = encode(val_words)
     vgen = torch.Generator(device=dev).manual_seed(1234)
@@ -1245,13 +1502,20 @@ def train(
     val_batch = make_inputs(*word_states(va_x, va_pres, vidx, gen=vgen))
 
     run = wandb.init(
-        project="transformer-hangman-solver", name=name, config=cfg, job_type="train"
+        project="transformer-hangman-solver",
+        name=name,
+        config=cfg,
+        job_type="train",
+        mode="disabled" if grpo_bench else None,
     )
     run.summary["n_params"] = n_params
     run.summary["flops_per_token"] = flops_per_token(P)
     run.summary["grid"] = f"{R}x{P}"
     print("W&B:", run.url, "| params:", f"{n_params:,}", flush=True)
 
+    if grpo_bench:
+        assert grpo, "--grpo-bench needs --grpo"
+        return grpo_benchmark()
     os.makedirs(f"/runs/{name}", exist_ok=True)
     if ensemble:
         return ensemble_eval()
@@ -1419,6 +1683,8 @@ def main(
     grpo_ent: float = 0.0,
     grpo_const_lr: bool = False,
     grpo_pack_rollout: bool = False,
+    grpo_cudagraph: bool = False,
+    grpo_bench: int = 0,
     backbone: str = "gpt",
     seed: int = 0,
     lr_scale: float = -1.0,
@@ -1440,6 +1706,8 @@ def main(
         grpo_ent=grpo_ent,
         grpo_const_lr=grpo_const_lr,
         grpo_pack_rollout=grpo_pack_rollout,
+        grpo_cudagraph=grpo_cudagraph,
+        grpo_bench=grpo_bench,
         backbone=backbone,
         seed=seed,
         lr_scale=lr_scale,
